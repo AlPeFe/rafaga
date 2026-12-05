@@ -1,0 +1,1111 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use eframe::glow::HasContext;
+use egui::{
+    Align2, Area, Color32, CornerRadius, FontId, Id, Key, Margin, Order, Pos2, Rect, Sense, Stroke,
+    TextureFilter, TextureHandle, TextureOptions, Vec2, ViewportCommand,
+};
+
+use crate::cache::{CacheKey, CacheResult, ImageCache};
+use crate::decoder::{DecodeVariant, DecodedImage, ImageFormat, RafMode};
+use crate::library::{PhotoLibrary, ViewMode};
+
+const MAX_GPU_TEXTURES: usize = 6;
+const BG_COLOR: Color32 = Color32::from_rgb(17, 18, 20);
+const PILL_BG: Color32 = Color32::from_rgba_premultiplied(15, 16, 19, 220);
+const ACCENT_JPG: Color32 = Color32::from_rgb(90, 190, 255);
+const ACCENT_RAF: Color32 = Color32::from_rgb(255, 158, 72);
+const ACCENT_PNG: Color32 = Color32::from_rgb(96, 224, 156);
+const ACCENT_WEBP: Color32 = Color32::from_rgb(196, 146, 255);
+
+struct GpuTexEntry {
+    handle: TextureHandle,
+    image: Arc<DecodedImage>,
+    last_used: u64,
+}
+
+struct Toast {
+    text: String,
+    expires: Instant,
+}
+
+pub struct RafagaApp {
+    library: PhotoLibrary,
+    cache: ImageCache,
+    gpu_textures: HashMap<CacheKey, GpuTexEntry>,
+    gpu_tick: u64,
+    active_displayed: Option<CacheKey>,
+    focus_changed_at: Instant,
+
+    // RAF decode preference (default: fast real unbaked RAW with instant progressive preview)
+    raf_mode: RafMode,
+
+    // View transform (read-only GPU view state)
+    fit_to_window: bool,
+    zoom_rel_fit: f32,
+    pan: Vec2,
+    /// Visual clockwise rotation in 90° steps (0, 1, 2, 3). Never modifies files.
+    rotation_quarters: u8,
+
+    // UI toggles
+    show_info: bool,
+    show_legend: bool,
+    fullscreen: bool,
+    toast: Option<Toast>,
+    last_title: String,
+}
+
+impl RafagaApp {
+    pub fn new(cc: &eframe::CreationContext<'_>, initial_target: Option<PathBuf>) -> Self {
+        let max_texture_dim = cc
+            .gl
+            .as_ref()
+            .map(|gl| unsafe { gl.get_parameter_i32(eframe::glow::MAX_TEXTURE_SIZE) } as usize)
+            .filter(|&d| d >= 2048)
+            .unwrap_or(8192);
+
+        let cache = ImageCache::new(max_texture_dim, Some(cc.egui_ctx.clone()));
+        let raf_mode = RafMode::RawFast;
+
+        // Kick off decoding of the requested file immediately before scanning the directory.
+        if let Some(ref target) = initial_target {
+            if target.is_file() {
+                let canon = std::fs::canonicalize(target).unwrap_or_else(|_| target.clone());
+                let primary = primary_requests_for(&canon, raf_mode);
+                cache.request_focus(&primary, &[]);
+            }
+        }
+
+        let library = match initial_target {
+            Some(ref path) => PhotoLibrary::open(path),
+            None => PhotoLibrary::empty(),
+        };
+
+        let mut app = Self {
+            library,
+            cache,
+            gpu_textures: HashMap::new(),
+            gpu_tick: 0,
+            active_displayed: None,
+            focus_changed_at: Instant::now(),
+            raf_mode,
+            fit_to_window: true,
+            zoom_rel_fit: 1.0,
+            pan: Vec2::ZERO,
+            rotation_quarters: 0,
+            show_info: true,
+            show_legend: true,
+            fullscreen: false,
+            toast: None,
+            last_title: String::new(),
+        };
+        app.schedule_current();
+        app
+    }
+
+    fn open_target(&mut self, path: &Path) {
+        self.cache.clear();
+        self.gpu_textures.clear();
+        self.active_displayed = None;
+        self.library = PhotoLibrary::open(path);
+        self.reset_view();
+        self.schedule_current();
+    }
+
+    fn schedule_current(&mut self) {
+        self.focus_changed_at = Instant::now();
+        if let Some(current) = self.library.current_path().cloned() {
+            let primary = primary_requests_for(&current, self.raf_mode);
+            let prefetch = self.library.prefetch_requests(self.raf_mode);
+            self.cache.request_focus(&primary, &prefetch);
+        }
+    }
+
+    fn reset_view(&mut self) {
+        self.fit_to_window = true;
+        self.zoom_rel_fit = 1.0;
+        self.pan = Vec2::ZERO;
+        self.rotation_quarters = 0;
+    }
+
+    fn rotate_cw(&mut self) {
+        self.rotation_quarters = (self.rotation_quarters + 1) % 4;
+        self.pan = Vec2::ZERO;
+    }
+
+    fn rotate_ccw(&mut self) {
+        self.rotation_quarters = (self.rotation_quarters + 3) % 4;
+        self.pan = Vec2::ZERO;
+    }
+
+    fn show_toast(&mut self, msg: impl Into<String>) {
+        self.toast = Some(Toast {
+            text: msg.into(),
+            expires: Instant::now() + Duration::from_millis(1800),
+        });
+    }
+
+    fn get_or_upload_texture(
+        &mut self,
+        ctx: &egui::Context,
+        key: &CacheKey,
+        decoded: Arc<DecodedImage>,
+    ) -> TextureHandle {
+        self.gpu_tick += 1;
+        let tick = self.gpu_tick;
+
+        if let Some(entry) = self.gpu_textures.get_mut(key) {
+            entry.last_used = tick;
+            return entry.handle.clone();
+        }
+
+        let options = TextureOptions {
+            magnification: TextureFilter::Linear,
+            minification: TextureFilter::Linear,
+            ..Default::default()
+        };
+        let tex_name = format!("{}::{:?}", key.path.to_string_lossy(), key.variant);
+        let handle = ctx.load_texture(tex_name, decoded.color_image.clone(), options);
+
+        self.gpu_textures.insert(
+            key.clone(),
+            GpuTexEntry {
+                handle: handle.clone(),
+                image: decoded,
+                last_used: tick,
+            },
+        );
+
+        while self.gpu_textures.len() > MAX_GPU_TEXTURES {
+            let victim = self
+                .gpu_textures
+                .iter()
+                .filter(|(k, _)| *k != key)
+                .min_by_key(|(_, v)| v.last_used)
+                .map(|(k, _)| k.clone());
+            if let Some(k) = victim {
+                self.gpu_textures.remove(&k);
+            } else {
+                break;
+            }
+        }
+
+        handle
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context, viewport_size: Vec2) {
+        let dropped: Option<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .find_map(|f| f.path.clone())
+        });
+        if let Some(path) = dropped {
+            self.open_target(&path);
+            self.show_toast(format!(
+                "Abierto: {}",
+                path.file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| path.display().to_string())
+            ));
+        }
+
+        let mut nav_delta: isize = 0;
+        let mut go_first = false;
+        let mut go_last = false;
+        let mut toggle_pair = false;
+        let mut cycle_raf_mode = false;
+        let mut cycle_view_mode = false;
+        let mut toggle_info = false;
+        let mut toggle_legend = false;
+        let mut toggle_fullscreen = false;
+        let mut zoom_fit = false;
+        let mut zoom_100 = false;
+        let mut zoom_step: f32 = 0.0;
+        let mut rot_delta: i8 = 0;
+        let mut quit = false;
+
+        ctx.input(|i| {
+            if i.key_pressed(Key::Escape) || i.key_pressed(Key::Q) {
+                quit = true;
+            }
+            if i.key_pressed(Key::ArrowRight)
+                || i.key_pressed(Key::Space)
+                || i.key_pressed(Key::PageDown)
+            {
+                nav_delta += 1;
+            }
+            if i.key_pressed(Key::ArrowLeft)
+                || i.key_pressed(Key::Backspace)
+                || i.key_pressed(Key::PageUp)
+            {
+                nav_delta -= 1;
+            }
+            if i.key_pressed(Key::Home) {
+                go_first = true;
+            }
+            if i.key_pressed(Key::End) {
+                go_last = true;
+            }
+            if i.key_pressed(Key::R) {
+                toggle_pair = true;
+            }
+            if i.key_pressed(Key::D) {
+                cycle_raf_mode = true;
+            }
+            if i.key_pressed(Key::M) {
+                cycle_view_mode = true;
+            }
+            if i.key_pressed(Key::I) {
+                toggle_info = true;
+            }
+            if i.key_pressed(Key::H) || i.key_pressed(Key::Questionmark) {
+                toggle_legend = true;
+            }
+            if i.key_pressed(Key::F11) {
+                toggle_fullscreen = true;
+            }
+            if i.key_pressed(Key::Num0) || i.key_pressed(Key::F) {
+                zoom_fit = true;
+            }
+            if i.key_pressed(Key::Num1) {
+                zoom_100 = true;
+            }
+            if i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals) {
+                zoom_step += 1.0;
+            }
+            if i.key_pressed(Key::Minus) {
+                zoom_step -= 1.0;
+            }
+            if i.key_pressed(Key::OpenBracket) || i.key_pressed(Key::Comma) {
+                rot_delta -= 1;
+            }
+            if i.key_pressed(Key::CloseBracket) || i.key_pressed(Key::Period) {
+                rot_delta += 1;
+            }
+        });
+
+        if quit {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        }
+
+        if nav_delta != 0 && self.library.step(nav_delta) {
+            self.reset_view();
+            self.schedule_current();
+        } else if go_first && self.library.go_first() {
+            self.reset_view();
+            self.schedule_current();
+        } else if go_last && self.library.go_last() {
+            self.reset_view();
+            self.schedule_current();
+        }
+
+        if toggle_pair {
+            if let Some(new_fmt) = self.library.toggle_pair_format() {
+                // Keep zoom & pan intact when comparing JPG <-> RAF!
+                self.schedule_current();
+                let label = match new_fmt {
+                    ImageFormat::Jpeg => "Mostrando: JPG (perfil cámara)".to_string(),
+                    ImageFormat::Raf => format!("Mostrando: RAF ({})", self.raf_mode.label()),
+                    _ => format!("Mostrando: {}", new_fmt.label()),
+                };
+                self.show_toast(label);
+            } else if self.library.current().is_some() {
+                self.show_toast("Esta foto no tiene par JPG+RAF");
+            }
+        }
+
+        if cycle_raf_mode {
+            self.raf_mode = self.raf_mode.next();
+            self.schedule_current();
+            self.show_toast(format!("Modo RAF: {}", self.raf_mode.label()));
+        }
+
+        if cycle_view_mode {
+            let mode = self.library.cycle_mode();
+            self.reset_view();
+            self.schedule_current();
+            self.show_toast(format!("Carpeta: {}", mode.label()));
+        }
+
+        if toggle_info {
+            self.show_info = !self.show_info;
+        }
+        if toggle_legend {
+            self.show_legend = !self.show_legend;
+        }
+        if rot_delta > 0 {
+            self.rotate_cw();
+        } else if rot_delta < 0 {
+            self.rotate_ccw();
+        }
+        if toggle_fullscreen {
+            self.fullscreen = !self.fullscreen;
+            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(self.fullscreen));
+        }
+        if zoom_fit {
+            self.fit_to_window = true;
+            self.zoom_rel_fit = 1.0;
+            self.pan = Vec2::ZERO;
+        }
+        if zoom_100 {
+            if let Some(img) = self.current_displayed_image() {
+                let eff_dims = rotated_size(
+                    Vec2::new(img.orig_width as f32, img.orig_height as f32),
+                    self.rotation_quarters,
+                );
+                let fit_scale = compute_fit_scale(viewport_size, eff_dims);
+                if fit_scale > 0.0 {
+                    let ppp = ctx.pixels_per_point();
+                    let target_scale = 1.0 / ppp;
+                    self.fit_to_window = false;
+                    self.zoom_rel_fit = (target_scale / fit_scale).clamp(0.1, 32.0);
+                    self.pan = Vec2::ZERO;
+                }
+            }
+        }
+        if zoom_step != 0.0 {
+            let factor = if zoom_step > 0.0 { 1.25 } else { 1.0 / 1.25 };
+            self.fit_to_window = false;
+            self.zoom_rel_fit = (self.zoom_rel_fit * factor).clamp(0.1, 32.0);
+        }
+    }
+
+    fn current_displayed_image(&self) -> Option<Arc<DecodedImage>> {
+        let key = self.active_displayed.as_ref()?;
+        self.gpu_textures.get(key).map(|e| Arc::clone(&e.image))
+    }
+
+    fn update_window_title(&mut self, ctx: &egui::Context) {
+        let title = if let Some(path) = self.library.current_path() {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| path.display().to_string());
+            format!(
+                "rafaga — {} ({}/{})",
+                name,
+                self.library.index + 1,
+                self.library.len()
+            )
+        } else {
+            "rafaga".to_string()
+        };
+
+        if title != self.last_title {
+            self.last_title = title.clone();
+            ctx.send_viewport_cmd(ViewportCommand::Title(title));
+        }
+    }
+
+    fn resolve_current_image(
+        &mut self,
+        ctx: &egui::Context,
+        path: &Path,
+    ) -> (Option<String>, bool, bool) {
+        let fmt = ImageFormat::from_path(path);
+        match fmt {
+            Some(ImageFormat::Raf) => {
+                let desired = self.raf_mode.target_variant();
+                let desired_key = CacheKey {
+                    path: path.to_path_buf(),
+                    variant: desired,
+                };
+                match self.cache.get(path, desired) {
+                    Some(CacheResult::Ready(decoded)) => {
+                        let _ = self.get_or_upload_texture(ctx, &desired_key, decoded);
+                        self.active_displayed = Some(desired_key);
+                        (None, false, false)
+                    }
+                    Some(CacheResult::Error(err)) => {
+                        // Graceful fallback to embedded JPEG preview if real RAW failed.
+                        if desired != DecodeVariant::RafPreview {
+                            let prev_key = CacheKey {
+                                path: path.to_path_buf(),
+                                variant: DecodeVariant::RafPreview,
+                            };
+                            match self.cache.get(path, DecodeVariant::RafPreview) {
+                                Some(CacheResult::Ready(decoded)) => {
+                                    let _ = self.get_or_upload_texture(ctx, &prev_key, decoded);
+                                    self.active_displayed = Some(prev_key);
+                                    return (None, false, false);
+                                }
+                                Some(CacheResult::Error(_)) => {
+                                    self.active_displayed = None;
+                                    return (Some(err), false, false);
+                                }
+                                None => return (None, true, false),
+                            }
+                        }
+                        self.active_displayed = None;
+                        (Some(err), false, false)
+                    }
+                    None => {
+                        // Progressive display: show embedded preview immediately while real RAW decodes!
+                        if desired != DecodeVariant::RafPreview {
+                            let prev_key = CacheKey {
+                                path: path.to_path_buf(),
+                                variant: DecodeVariant::RafPreview,
+                            };
+                            if let Some(CacheResult::Ready(decoded)) =
+                                self.cache.get(path, DecodeVariant::RafPreview)
+                            {
+                                let _ = self.get_or_upload_texture(ctx, &prev_key, decoded);
+                                self.active_displayed = Some(prev_key);
+                                return (None, false, true);
+                            }
+                        }
+                        (None, true, false)
+                    }
+                }
+            }
+            _ => {
+                let key = CacheKey {
+                    path: path.to_path_buf(),
+                    variant: DecodeVariant::Standard,
+                };
+                match self.cache.get(path, DecodeVariant::Standard) {
+                    Some(CacheResult::Ready(decoded)) => {
+                        let _ = self.get_or_upload_texture(ctx, &key, decoded);
+                        self.active_displayed = Some(key);
+                        (None, false, false)
+                    }
+                    Some(CacheResult::Error(err)) => {
+                        self.active_displayed = None;
+                        (Some(err), false, false)
+                    }
+                    None => (None, true, false),
+                }
+            }
+        }
+    }
+}
+
+fn primary_requests_for(path: &Path, raf_mode: RafMode) -> Vec<(PathBuf, DecodeVariant)> {
+    match ImageFormat::from_path(path) {
+        Some(ImageFormat::Raf) => {
+            let target = raf_mode.target_variant();
+            if target == DecodeVariant::RafPreview {
+                vec![(path.to_path_buf(), DecodeVariant::RafPreview)]
+            } else {
+                // Worker 0 decodes instant preview while Worker 1 decodes real RAW simultaneously!
+                vec![
+                    (path.to_path_buf(), DecodeVariant::RafPreview),
+                    (path.to_path_buf(), target),
+                ]
+            }
+        }
+        _ => vec![(path.to_path_buf(), DecodeVariant::Standard)],
+    }
+}
+
+impl eframe::App for RafagaApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.cache.set_repaint_ctx(ctx.clone());
+        self.update_window_title(ctx);
+
+        let panel_frame = egui::Frame::NONE.fill(BG_COLOR);
+        egui::CentralPanel::default()
+            .frame(panel_frame)
+            .show(ctx, |ui| {
+                let rect = ui.max_rect();
+                self.handle_shortcuts(ctx, rect.size());
+
+                let current_path = self.library.current_path().cloned();
+                let (current_error, is_loading, upgrading_raw) = if let Some(ref path) = current_path
+                {
+                    self.resolve_current_image(ctx, path)
+                } else {
+                    self.active_displayed = None;
+                    (None, false, false)
+                };
+
+                // Canvas interaction: drag to pan, double-click fullscreen, wheel zoom anchored to cursor.
+                let response = ui.allocate_rect(rect, Sense::click_and_drag());
+
+                if response.double_clicked() {
+                    self.fullscreen = !self.fullscreen;
+                    ctx.send_viewport_cmd(ViewportCommand::Fullscreen(self.fullscreen));
+                }
+
+                if response.dragged() {
+                    self.fit_to_window = false;
+                    self.pan += response.drag_delta();
+                }
+
+                let scroll_y = ctx.input(|i| i.raw_scroll_delta.y);
+                if scroll_y.abs() > 0.1 && response.hovered() {
+                    let zoom_factor = (1.0018_f32).powf(scroll_y * 3.0).clamp(0.5, 2.0);
+                    let old_zoom = if self.fit_to_window {
+                        1.0
+                    } else {
+                        self.zoom_rel_fit
+                    };
+                    let new_zoom = (old_zoom * zoom_factor).clamp(0.1, 32.0);
+                    let ratio = new_zoom / old_zoom;
+
+                    if let Some(pointer) = ctx.input(|i| i.pointer.hover_pos()) {
+                        let center = rect.center();
+                        let offset_from_center = pointer - center;
+                        self.pan = offset_from_center + (self.pan - offset_from_center) * ratio;
+                    }
+                    self.fit_to_window = false;
+                    self.zoom_rel_fit = new_zoom;
+                }
+
+                // Render image texture.
+                let painter = ui.painter_at(rect);
+                let mut shown_info: Option<(Arc<DecodedImage>, f32)> = None;
+
+                if let Some(ref disp_key) = self.active_displayed {
+                    if let Some(entry) = self.gpu_textures.get(disp_key) {
+                        let tex_size = rotated_size(entry.handle.size_vec2(), self.rotation_quarters);
+                        let fit_scale = compute_fit_scale(rect.size(), tex_size);
+                        let rel_zoom = if self.fit_to_window {
+                            1.0
+                        } else {
+                            self.zoom_rel_fit
+                        };
+                        let draw_size = tex_size * (fit_scale * rel_zoom);
+                        let img_center = rect.center() + self.pan;
+                        let img_rect = Rect::from_center_size(img_center, draw_size);
+
+                        // Subtle dark checkerboard behind PNG/WebP so alpha transparency is clear.
+                        if matches!(entry.image.format, ImageFormat::Png | ImageFormat::Webp) {
+                            draw_alpha_backdrop(&painter, img_rect.intersect(rect));
+                        }
+
+                        draw_rotated_texture(
+                            &painter,
+                            entry.handle.id(),
+                            img_rect,
+                            self.rotation_quarters,
+                        );
+
+                        let eff_orig_w = if self.rotation_quarters % 2 == 1 {
+                            entry.image.orig_height
+                        } else {
+                            entry.image.orig_width
+                        };
+                        let actual_pct = (draw_size.x * ctx.pixels_per_point()
+                            / eff_orig_w.max(1) as f32)
+                            * 100.0;
+                        shown_info = Some((Arc::clone(&entry.image), actual_pct));
+                    }
+                } else if let Some(ref err) = current_error {
+                    painter.text(
+                        rect.center(),
+                        Align2::CENTER_CENTER,
+                        format!("No se pudo mostrar esta imagen\n{err}"),
+                        FontId::proportional(16.0),
+                        Color32::from_rgb(240, 120, 120),
+                    );
+                } else if self.library.is_empty() {
+                    painter.text(
+                        rect.center(),
+                        Align2::CENTER_CENTER,
+                        "rafaga — Visor rápido JPG · Fujifilm RAF (RAW real) · PNG · WebP\n\nArrastra aquí una foto o carpeta, o ábrela desde el explorador de archivos.\nPulsa H para ver los atajos.",
+                        FontId::proportional(16.0),
+                        Color32::from_gray(170),
+                    );
+                }
+
+                // Top-right progress badge when loading or progressively upgrading preview -> real RAW.
+                if upgrading_raw {
+                    draw_pill(
+                        &painter,
+                        Pos2::new(rect.right() - 14.0, rect.top() + 14.0),
+                        Align2::RIGHT_TOP,
+                        "Revelando RAW real...",
+                        ACCENT_RAF,
+                    );
+                    ctx.request_repaint_after(Duration::from_millis(30));
+                } else if is_loading && self.focus_changed_at.elapsed() > Duration::from_millis(70)
+                {
+                    draw_pill(
+                        &painter,
+                        Pos2::new(rect.right() - 14.0, rect.top() + 14.0),
+                        Align2::RIGHT_TOP,
+                        "Cargando...",
+                        Color32::from_gray(220),
+                    );
+                    ctx.request_repaint_after(Duration::from_millis(30));
+                }
+
+                // Top-left interactive HUD: counter + clickable JPG/RAF pair pills + RAF mode + rotate.
+                let mut switch_pair_to: Option<bool> = None;
+                let mut click_cycle_raf = false;
+                let mut click_rot_ccw = false;
+                let mut click_rot_cw = false;
+
+                if let Some(entry) = self.library.current().cloned() {
+                    let active_fmt = entry.active_format(self.library.prefer_raf);
+                    let zoom_pct = if !self.fit_to_window {
+                        shown_info.as_ref().map(|(_, p)| *p)
+                    } else {
+                        None
+                    };
+                    let shown_variant = shown_info.as_ref().map(|(img, _)| img.variant);
+
+                    Area::new(Id::new("top_left_hud"))
+                        .order(Order::Foreground)
+                        .fixed_pos(Pos2::new(rect.left() + 14.0, rect.top() + 14.0))
+                        .show(ctx, |ui| {
+                            egui::Frame::NONE
+                                .fill(PILL_BG)
+                                .corner_radius(CornerRadius::same(8))
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    Color32::from_rgba_premultiplied(255, 255, 255, 24),
+                                ))
+                                .inner_margin(Margin::symmetric(10, 5))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "{} / {}",
+                                                self.library.index + 1,
+                                                self.library.len()
+                                            ))
+                                            .size(13.0)
+                                            .color(Color32::from_gray(215)),
+                                        );
+
+                                        if self.library.mode != ViewMode::Grouped {
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "· {}",
+                                                    self.library.mode.label()
+                                                ))
+                                                .size(12.0)
+                                                .color(Color32::from_gray(155)),
+                                            );
+                                        }
+
+                                        if entry.has_pair() {
+                                            let is_raf = active_fmt == Some(ImageFormat::Raf);
+                                            if pill_button(ui, "JPG", !is_raf, ACCENT_JPG).clicked()
+                                            {
+                                                switch_pair_to = Some(false);
+                                            }
+                                            if pill_button(ui, "RAF", is_raf, ACCENT_RAF).clicked()
+                                            {
+                                                switch_pair_to = Some(true);
+                                            }
+                                        } else if let Some(fmt) = active_fmt {
+                                            let col = format_color(fmt);
+                                            ui.label(
+                                                egui::RichText::new(fmt.label())
+                                                    .size(13.0)
+                                                    .strong()
+                                                    .color(col),
+                                            );
+                                        }
+
+                                        if active_fmt == Some(ImageFormat::Raf) {
+                                            let stage = if upgrading_raw {
+                                                "Preview → RAW"
+                                            } else {
+                                                match shown_variant {
+                                                    Some(DecodeVariant::RafRawFast) => "RAW real",
+                                                    Some(DecodeVariant::RafRawFull) => "RAW 1:1",
+                                                    Some(DecodeVariant::RafPreview) => {
+                                                        "Preview Fuji"
+                                                    }
+                                                    _ => match self.raf_mode {
+                                                        RafMode::RawFast => "RAW real",
+                                                        RafMode::RawFull => "RAW 1:1",
+                                                        RafMode::PreviewOnly => "Preview Fuji",
+                                                    },
+                                                }
+                                            };
+                                            if pill_button(ui, stage, true, ACCENT_RAF)
+                                                .on_hover_text("Tecla D: cambiar modo de revelado RAF")
+                                                .clicked()
+                                            {
+                                                click_cycle_raf = true;
+                                            }
+                                        }
+
+                                        if pill_button(ui, "↺", false, Color32::from_gray(220))
+                                            .on_hover_text("Rotar 90° izq. ([ o ,)")
+                                            .clicked()
+                                        {
+                                            click_rot_ccw = true;
+                                        }
+                                        if pill_button(ui, "↻", false, Color32::from_gray(220))
+                                            .on_hover_text("Rotar 90° der. (] o .)")
+                                            .clicked()
+                                        {
+                                            click_rot_cw = true;
+                                        }
+                                        if self.rotation_quarters != 0 {
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "{}°",
+                                                    self.rotation_quarters as u16 * 90
+                                                ))
+                                                .size(12.0)
+                                                .color(Color32::from_gray(175)),
+                                            );
+                                        }
+
+                                        if let Some(pct) = zoom_pct {
+                                            ui.label(
+                                                egui::RichText::new(format!("· {pct:.0}%"))
+                                                    .size(13.0)
+                                                    .color(Color32::from_gray(190)),
+                                            );
+                                        }
+                                    });
+                                });
+                        });
+                }
+
+                if click_rot_ccw {
+                    self.rotate_ccw();
+                }
+                if click_rot_cw {
+                    self.rotate_cw();
+                }
+
+                if let Some(want_raf) = switch_pair_to {
+                    if let Some(new_fmt) = self.library.set_prefer_raf(want_raf) {
+                        self.schedule_current();
+                        let label = match new_fmt {
+                            ImageFormat::Jpeg => "Mostrando: JPG (perfil cámara)".to_string(),
+                            ImageFormat::Raf => {
+                                format!("Mostrando: RAF ({})", self.raf_mode.label())
+                            }
+                            _ => format!("Mostrando: {}", new_fmt.label()),
+                        };
+                        self.show_toast(label);
+                    }
+                }
+                if click_cycle_raf {
+                    self.raf_mode = self.raf_mode.next();
+                    self.schedule_current();
+                    self.show_toast(format!("Modo RAF: {}", self.raf_mode.label()));
+                }
+
+                // Bottom sleek EXIF & filename bar (toggle with I).
+                if self.show_info {
+                    if let (Some(path), Some((img, _))) = (&current_path, &shown_info) {
+                        let fname = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        let size_mb = img.file_size as f64 / (1024.0 * 1024.0);
+                        let fmt_tag = img.format_tag();
+                        let exif_line = img.exif.formatted_line();
+                        let info_text = if exif_line.is_empty() {
+                            format!(
+                                "{fname}   ·   {}×{}   ·   {size_mb:.1} MB ({fmt_tag})   ·   {:.0} ms",
+                                img.orig_width, img.orig_height, img.decode_ms
+                            )
+                        } else {
+                            format!(
+                                "{fname}   ·   {}×{}   ·   {size_mb:.1} MB ({fmt_tag})   ·   {exif_line}   ·   {:.0} ms",
+                                img.orig_width, img.orig_height, img.decode_ms
+                            )
+                        };
+
+                        draw_pill(
+                            &painter,
+                            Pos2::new(rect.center().x, rect.bottom() - 14.0),
+                            Align2::CENTER_BOTTOM,
+                            &info_text,
+                            Color32::from_gray(230),
+                        );
+                    }
+                }
+
+                // Toast feedback.
+                if let Some(ref toast) = self.toast {
+                    if Instant::now() < toast.expires {
+                        draw_pill(
+                            &painter,
+                            Pos2::new(rect.center().x, rect.top() + 18.0),
+                            Align2::CENTER_TOP,
+                            &toast.text,
+                            Color32::WHITE,
+                        );
+                        ctx.request_repaint_after(Duration::from_millis(100));
+                    } else {
+                        self.toast = None;
+                    }
+                }
+
+                // Unobtrusive compact side legend (bottom-right, above EXIF bar). Toggle with H.
+                if self.show_legend {
+                    let mut close_legend = false;
+                    Area::new(Id::new("side_legend"))
+                        .order(Order::Foreground)
+                        .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-12.0, -52.0))
+                        .show(ctx, |ui| {
+                            egui::Frame::NONE
+                                .fill(Color32::from_rgba_premultiplied(14, 15, 18, 175))
+                                .corner_radius(CornerRadius::same(7))
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    Color32::from_rgba_premultiplied(255, 255, 255, 16),
+                                ))
+                                .inner_margin(Margin::symmetric(9, 7))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new("Atajos")
+                                                .size(11.0)
+                                                .strong()
+                                                .color(Color32::from_gray(165)),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                let x_btn = egui::Button::new(
+                                                    egui::RichText::new("×")
+                                                        .size(11.5)
+                                                        .color(Color32::from_gray(140)),
+                                                )
+                                                .frame(false);
+                                                if ui
+                                                    .add(x_btn)
+                                                    .on_hover_text("Ocultar leyenda (H)")
+                                                    .clicked()
+                                                {
+                                                    close_legend = true;
+                                                }
+                                            },
+                                        );
+                                    });
+                                    ui.add_space(2.0);
+                                    let items = [
+                                        ("← / →", "Anterior / sig."),
+                                        ("R", "JPG ↔ RAF"),
+                                        ("D", "Modo RAW"),
+                                        ("M", "Filtro carpeta"),
+                                        ("[ / ]", "Rotar 90°"),
+                                        ("Rueda", "Zoom"),
+                                        ("0 / 1", "Ajustar / 100%"),
+                                        ("F11", "Pantalla comp."),
+                                        ("I", "Info EXIF"),
+                                        ("H", "Leyenda"),
+                                        ("Esc / Q", "Salir"),
+                                    ];
+                                    egui::Grid::new("compact_legend_grid")
+                                        .spacing([10.0, 2.0])
+                                        .show(ui, |ui| {
+                                            for (k, d) in items {
+                                                ui.label(
+                                                    egui::RichText::new(k)
+                                                        .size(11.0)
+                                                        .monospace()
+                                                        .color(ACCENT_JPG),
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new(d)
+                                                        .size(11.0)
+                                                        .color(Color32::from_gray(175)),
+                                                );
+                                                ui.end_row();
+                                            }
+                                        });
+                                });
+                        });
+                    if close_legend {
+                        self.show_legend = false;
+                    }
+                } else {
+                    // Tiny discreet '?' button in bottom-right corner to re-open legend anytime.
+                    let mut open_legend = false;
+                    Area::new(Id::new("side_legend_reopen"))
+                        .order(Order::Foreground)
+                        .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-12.0, -14.0))
+                        .show(ctx, |ui| {
+                            if pill_button(ui, "?", false, Color32::from_gray(180))
+                                .on_hover_text("Mostrar atajos (H)")
+                                .clicked()
+                            {
+                                open_legend = true;
+                            }
+                        });
+                    if open_legend {
+                        self.show_legend = true;
+                    }
+                }
+            });
+    }
+}
+
+fn rotated_size(size: Vec2, quarters: u8) -> Vec2 {
+    if quarters % 2 == 1 {
+        Vec2::new(size.y, size.x)
+    } else {
+        size
+    }
+}
+
+fn rotation_uvs(quarters: u8) -> [Pos2; 4] {
+    // Order: [Top-Left, Top-Right, Bottom-Right, Bottom-Left]
+    match quarters % 4 {
+        1 => [
+            Pos2::new(0.0, 1.0),
+            Pos2::new(0.0, 0.0),
+            Pos2::new(1.0, 0.0),
+            Pos2::new(1.0, 1.0),
+        ],
+        2 => [
+            Pos2::new(1.0, 1.0),
+            Pos2::new(0.0, 1.0),
+            Pos2::new(0.0, 0.0),
+            Pos2::new(1.0, 0.0),
+        ],
+        3 => [
+            Pos2::new(1.0, 0.0),
+            Pos2::new(1.0, 1.0),
+            Pos2::new(0.0, 1.0),
+            Pos2::new(0.0, 0.0),
+        ],
+        _ => [
+            Pos2::new(0.0, 0.0),
+            Pos2::new(1.0, 0.0),
+            Pos2::new(1.0, 1.0),
+            Pos2::new(0.0, 1.0),
+        ],
+    }
+}
+
+fn draw_rotated_texture(
+    painter: &egui::Painter,
+    tex_id: egui::TextureId,
+    rect: Rect,
+    quarters: u8,
+) {
+    let uvs = rotation_uvs(quarters);
+    let mut mesh = egui::Mesh::with_texture(tex_id);
+    let corners = [
+        rect.left_top(),
+        rect.right_top(),
+        rect.right_bottom(),
+        rect.left_bottom(),
+    ];
+    for (pos, uv) in corners.into_iter().zip(uvs) {
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos,
+            uv,
+            color: Color32::WHITE,
+        });
+    }
+    mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+fn format_color(fmt: ImageFormat) -> Color32 {
+    match fmt {
+        ImageFormat::Jpeg => ACCENT_JPG,
+        ImageFormat::Raf => ACCENT_RAF,
+        ImageFormat::Png => ACCENT_PNG,
+        ImageFormat::Webp => ACCENT_WEBP,
+    }
+}
+
+fn pill_button(
+    ui: &mut egui::Ui,
+    text: &str,
+    active: bool,
+    accent: Color32,
+) -> egui::Response {
+    let fill = if active {
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 44)
+    } else {
+        Color32::TRANSPARENT
+    };
+    let fg = if active {
+        accent
+    } else {
+        Color32::from_gray(145)
+    };
+    let stroke = if active {
+        Stroke::new(1.0_f32, accent)
+    } else {
+        Stroke::new(1.0_f32, Color32::from_gray(65))
+    };
+    let btn = egui::Button::new(egui::RichText::new(text).size(12.5).strong().color(fg))
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(CornerRadius::same(5))
+        .min_size(Vec2::new(0.0, 20.0));
+    ui.add(btn)
+}
+
+fn draw_alpha_backdrop(painter: &egui::Painter, rect: Rect) {
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return;
+    }
+    let c1 = Color32::from_rgb(28, 30, 34);
+    let c2 = Color32::from_rgb(40, 43, 49);
+    painter.rect_filled(rect, CornerRadius::ZERO, c1);
+    let tile = 16.0_f32;
+    let cols = (rect.width() / tile).ceil() as i32;
+    let rows = (rect.height() / tile).ceil() as i32;
+    // Cap tiles on extreme zoom-out to keep frame time tiny.
+    if cols * rows > 12000 {
+        return;
+    }
+    for r in 0..rows {
+        for c in 0..cols {
+            if (r + c) % 2 == 0 {
+                continue;
+            }
+            let min = Pos2::new(rect.left() + c as f32 * tile, rect.top() + r as f32 * tile);
+            let max = Pos2::new(
+                (min.x + tile).min(rect.right()),
+                (min.y + tile).min(rect.bottom()),
+            );
+            painter.rect_filled(Rect::from_min_max(min, max), CornerRadius::ZERO, c2);
+        }
+    }
+}
+
+fn compute_fit_scale(viewport: Vec2, img: Vec2) -> f32 {
+    if img.x <= 0.0 || img.y <= 0.0 || viewport.x <= 0.0 || viewport.y <= 0.0 {
+        return 1.0;
+    }
+    (viewport.x / img.x).min(viewport.y / img.y)
+}
+
+fn draw_pill(painter: &egui::Painter, anchor: Pos2, align: Align2, text: &str, color: Color32) {
+    let font = FontId::proportional(13.5);
+    let galley = painter.layout_no_wrap(text.to_string(), font, color);
+    let pad = Vec2::new(12.0, 6.0);
+    let box_size = galley.size() + pad * 2.0;
+    let rect = align.anchor_size(anchor, box_size);
+    painter.rect(
+        rect,
+        CornerRadius::same(8),
+        PILL_BG,
+        Stroke::new(1.0_f32, Color32::from_rgba_premultiplied(255, 255, 255, 22)),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(rect.min + pad, galley, color);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rotation_uvs_map_top_left_pixel_clockwise() {
+        // Original top-left pixel is UV (0,0).
+        // 0° -> screen TL (idx 0), 90° CW -> TR (idx 1), 180° -> BR (idx 2), 270° -> BL (idx 3)
+        assert_eq!(rotation_uvs(0)[0], Pos2::new(0.0, 0.0));
+        assert_eq!(rotation_uvs(1)[1], Pos2::new(0.0, 0.0));
+        assert_eq!(rotation_uvs(2)[2], Pos2::new(0.0, 0.0));
+        assert_eq!(rotation_uvs(3)[3], Pos2::new(0.0, 0.0));
+    }
+}

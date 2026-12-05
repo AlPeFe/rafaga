@@ -1,0 +1,12 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Ráfaga
+GenericName=Visor de imágenes JPEG, Fujifilm RAF, PNG y WebP
+Comment=Visor ultrarrápido de solo lectura para JPEG, Fujifilm RAF (RAW real), PNG y WebP
+Exec=rafaga %f
+Icon=rafaga
+Terminal=false
+Categories=Graphics;Photography;Viewer;
+MimeType=image/jpeg;image/x-fuji-raf;image/png;image/webp;
+StartupWMClass=rafaga
