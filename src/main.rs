@@ -22,6 +22,7 @@ fn main() -> eframe::Result<()> {
                 println!("  ← / →, Espacio     Navegar entre fotos");
                 println!("  R                  Alternar JPG <-> RAF en pares");
                 println!("  D                  Modo RAF: RAW real rápido / RAW 1:1 / Preview Fuji");
+                println!("  P                  Mostrar/ocultar receta Fujifilm (si el EXIF la incluye)");
                 println!("  M                  Carpeta: Agrupados / Todos / Solo JPG / Solo RAF");
                 println!("  [ / ]  o  , / .    Rotar 90° izq. / der. (solo visual)");
                 println!("  Rueda / + / -      Zoom");

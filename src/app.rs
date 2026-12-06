@@ -21,6 +21,7 @@ const ACCENT_JPG: Color32 = Color32::from_rgb(90, 190, 255);
 const ACCENT_RAF: Color32 = Color32::from_rgb(255, 158, 72);
 const ACCENT_PNG: Color32 = Color32::from_rgb(96, 224, 156);
 const ACCENT_WEBP: Color32 = Color32::from_rgb(196, 146, 255);
+const ACCENT_FUJI: Color32 = Color32::from_rgb(225, 72, 54);
 
 struct GpuTexEntry {
     handle: TextureHandle,
@@ -56,6 +57,7 @@ pub struct RafagaApp {
     // UI toggles
     show_info: bool,
     show_legend: bool,
+    show_recipe: bool,
     fullscreen: bool,
     toast: Option<Toast>,
     last_title: String,
@@ -114,6 +116,7 @@ impl RafagaApp {
             rotation_quarters: 0,
             show_info: true,
             show_legend: true,
+            show_recipe: false,
             fullscreen: false,
             toast: None,
             last_title: String::new(),
@@ -242,6 +245,7 @@ impl RafagaApp {
         let mut cycle_view_mode = false;
         let mut toggle_info = false;
         let mut toggle_legend = false;
+        let mut toggle_recipe = false;
         let mut toggle_fullscreen = false;
         let mut zoom_fit = false;
         let mut zoom_100 = false;
@@ -282,6 +286,9 @@ impl RafagaApp {
             }
             if i.key_pressed(Key::I) {
                 toggle_info = true;
+            }
+            if i.key_pressed(Key::P) {
+                toggle_recipe = true;
             }
             if i.key_pressed(Key::H) || i.key_pressed(Key::Questionmark) {
                 toggle_legend = true;
@@ -355,6 +362,16 @@ impl RafagaApp {
 
         if toggle_info {
             self.show_info = !self.show_info;
+        }
+        if toggle_recipe {
+            let has_recipe = self
+                .current_displayed_image()
+                .is_some_and(|img| img.exif.fuji_recipe.is_some());
+            if has_recipe || self.show_recipe {
+                self.show_recipe = !self.show_recipe;
+            } else {
+                self.show_toast("Sin receta Fujifilm en el EXIF");
+            }
         }
         if toggle_legend {
             self.show_legend = !self.show_legend;
@@ -716,11 +733,15 @@ impl eframe::App for RafagaApp {
                     ctx.request_repaint_after(Duration::from_millis(30));
                 }
 
-                // Top-left interactive HUD: counter + clickable JPG/RAF pair pills + RAF mode + rotate.
+                // Top-left interactive HUD: counter + clickable JPG/RAF pair pills + RAF mode + rotate + Fuji recipe.
                 let mut switch_pair_to: Option<bool> = None;
                 let mut click_cycle_raf = false;
                 let mut click_rot_ccw = false;
                 let mut click_rot_cw = false;
+                let mut click_recipe = false;
+                let current_recipe = shown_info
+                    .as_ref()
+                    .and_then(|(img, _)| img.exif.fuji_recipe.clone());
 
                 if let Some(entry) = self.library.current().cloned() {
                     let active_fmt = entry.active_format(self.library.prefer_raf);
@@ -835,6 +856,21 @@ impl eframe::App for RafagaApp {
                                             );
                                         }
 
+                                        if let Some(ref rec) = current_recipe {
+                                            let label = format!("● {}", rec.short_badge());
+                                            if pill_button(
+                                                ui,
+                                                &label,
+                                                self.show_recipe,
+                                                ACCENT_FUJI,
+                                            )
+                                            .on_hover_text("Receta Fujifilm (P)")
+                                            .clicked()
+                                            {
+                                                click_recipe = true;
+                                            }
+                                        }
+
                                         if let Some(pct) = zoom_pct {
                                             ui.label(
                                                 egui::RichText::new(format!("· {pct:.0}%"))
@@ -852,6 +888,124 @@ impl eframe::App for RafagaApp {
                 }
                 if click_rot_cw {
                     self.rotate_cw();
+                }
+                if click_recipe {
+                    self.show_recipe = !self.show_recipe;
+                }
+
+                // Sleek compact Fujifilm Recipe card (top-left below HUD bar). Toggle with P or pill click.
+                if self.show_recipe {
+                    if let Some(ref rec) = current_recipe {
+                        let mut close_recipe = false;
+                        Area::new(Id::new("fuji_recipe_card"))
+                            .order(Order::Foreground)
+                            .fixed_pos(Pos2::new(rect.left() + 14.0, rect.top() + 50.0))
+                            .show(ctx, |ui| {
+                                let resp = egui::Frame::NONE
+                                    .fill(Color32::from_rgba_premultiplied(15, 16, 19, 205))
+                                    .corner_radius(CornerRadius::same(7))
+                                    .stroke(Stroke::new(
+                                        1.0_f32,
+                                        Color32::from_rgba_premultiplied(225, 72, 54, 75),
+                                    ))
+                                    .inner_margin(Margin::symmetric(10, 7))
+                                    .show(ui, |ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 2.0);
+                                        ui.spacing_mut().interact_size = Vec2::ZERO;
+
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                egui::RichText::new("●")
+                                                    .size(10.0)
+                                                    .color(ACCENT_FUJI),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(rec.short_badge())
+                                                    .size(11.5)
+                                                    .strong()
+                                                    .color(Color32::from_rgb(244, 241, 234)),
+                                            );
+                                        });
+                                        ui.add_space(3.0);
+
+                                        let mut rows: Vec<(&str, String)> = Vec::new();
+                                        if let Some(ref dr) = rec.dynamic_range {
+                                            rows.push(("DR", dr.clone()));
+                                        }
+                                        if let Some(ref wb) = rec.white_balance {
+                                            let full_wb = match rec.wb_shift {
+                                                Some(ref sh) => format!("{wb} ({sh})"),
+                                                None => wb.clone(),
+                                            };
+                                            rows.push(("WB", full_wb));
+                                        } else if let Some(ref sh) = rec.wb_shift {
+                                            rows.push(("WB Shift", sh.clone()));
+                                        }
+                                        match (&rec.highlight_tone, &rec.shadow_tone) {
+                                            (Some(h), Some(s)) => {
+                                                rows.push(("Tono", format!("H {h} · S {s}")));
+                                            }
+                                            (Some(h), None) => {
+                                                rows.push(("Highlight", h.clone()));
+                                            }
+                                            (None, Some(s)) => {
+                                                rows.push(("Shadow", s.clone()));
+                                            }
+                                            (None, None) => {}
+                                        }
+                                        if let Some(ref c) = rec.color {
+                                            rows.push(("Color", c.clone()));
+                                        }
+                                        if let Some(ref s) = rec.sharpness {
+                                            rows.push(("Nitidez", s.clone()));
+                                        }
+                                        if let Some(ref nr) = rec.noise_reduction {
+                                            rows.push(("NR ISO", nr.clone()));
+                                        }
+                                        if let Some(ref cl) = rec.clarity {
+                                            rows.push(("Claridad", cl.clone()));
+                                        }
+                                        if let Some(ref g) = rec.grain {
+                                            rows.push(("Grano", g.clone()));
+                                        }
+                                        if let Some(ref cc) = rec.color_chrome {
+                                            rows.push(("C. Chrome", cc.clone()));
+                                        }
+                                        if let Some(ref cb) = rec.color_chrome_blue {
+                                            rows.push(("CC Blue", cb.clone()));
+                                        }
+                                        if let Some(ref ev) = rec.exposure_comp {
+                                            rows.push(("Exp", ev.clone()));
+                                        }
+
+                                        for (label, val) in rows {
+                                            ui.horizontal(|ui| {
+                                                ui.add_sized(
+                                                    [58.0, 13.0],
+                                                    egui::Label::new(
+                                                        egui::RichText::new(label)
+                                                            .size(10.0)
+                                                            .color(Color32::from_gray(145)),
+                                                    ),
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new(val)
+                                                        .size(10.0)
+                                                        .color(Color32::from_gray(232)),
+                                                );
+                                            });
+                                        }
+                                    })
+                                    .response
+                                    .interact(Sense::click());
+                                if resp.on_hover_text("Clic o P para cerrar").clicked() {
+                                    close_recipe = true;
+                                }
+                            });
+                        if close_recipe {
+                            self.show_recipe = false;
+                        }
+                    }
                 }
 
                 if let Some(want_raf) = switch_pair_to {
@@ -943,6 +1097,7 @@ impl eframe::App for RafagaApp {
                                         ("←→", "Nav"),
                                         ("R", "JPG/RAF"),
                                         ("D", "RAW"),
+                                        ("P", "Receta"),
                                         ("M", "Modo"),
                                         ("[]", "Rotar"),
                                         ("0/1", "Zoom"),

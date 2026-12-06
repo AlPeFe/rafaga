@@ -142,6 +142,41 @@ impl RafMode {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FujiRecipe {
+    pub film_simulation: Option<String>,
+    pub dynamic_range: Option<String>,
+    pub white_balance: Option<String>,
+    pub wb_shift: Option<String>,
+    pub highlight_tone: Option<String>,
+    pub shadow_tone: Option<String>,
+    pub color: Option<String>,
+    pub sharpness: Option<String>,
+    pub noise_reduction: Option<String>,
+    pub clarity: Option<String>,
+    pub grain: Option<String>,
+    pub color_chrome: Option<String>,
+    pub color_chrome_blue: Option<String>,
+    pub exposure_comp: Option<String>,
+}
+
+impl FujiRecipe {
+    pub fn has_any(&self) -> bool {
+        self.film_simulation.is_some()
+            || self.dynamic_range.is_some()
+            || self.white_balance.is_some()
+            || self.highlight_tone.is_some()
+            || self.shadow_tone.is_some()
+            || self.color.is_some()
+            || self.grain.is_some()
+            || self.clarity.is_some()
+    }
+
+    pub fn short_badge(&self) -> &str {
+        self.film_simulation.as_deref().unwrap_or("Fuji Recipe")
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ExifSummary {
     pub camera: Option<String>,
@@ -151,6 +186,7 @@ pub struct ExifSummary {
     pub shutter: Option<String>,
     pub iso: Option<String>,
     pub date_taken: Option<String>,
+    pub fuji_recipe: Option<FujiRecipe>,
 }
 
 impl ExifSummary {
@@ -773,7 +809,319 @@ fn parse_exif(bytes: &[u8]) -> (u32, ExifSummary) {
         }
     }
 
+    let exposure_comp = exif_data
+        .get_field(Tag::ExposureBiasValue, In::PRIMARY)
+        .and_then(|field| match field.value {
+            Value::SRational(ref v) => v.first().and_then(|r| {
+                if r.denom == 0 {
+                    None
+                } else {
+                    let ev = r.num as f64 / r.denom as f64;
+                    if ev.abs() < 0.05 {
+                        None
+                    } else {
+                        Some(format!("{ev:+.1} EV"))
+                    }
+                }
+            }),
+            _ => None,
+        });
+
+    if let Some(field) = exif_data.get_field(Tag::MakerNote, In::PRIMARY) {
+        if let Value::Undefined(ref mn_bytes, _) = field.value {
+            summary.fuji_recipe = parse_fuji_makernote(mn_bytes, exposure_comp);
+        }
+    }
+
     (orientation, summary)
+}
+
+/// Parses Fujifilm MakerNote IFD (`FUJIFILM` header) into a human-readable film simulation recipe.
+fn parse_fuji_makernote(mn: &[u8], exposure_comp: Option<String>) -> Option<FujiRecipe> {
+    if mn.len() < 16 || &mn[0..8] != b"FUJIFILM" {
+        return None;
+    }
+    let ifd_off = u32::from_le_bytes([mn[8], mn[9], mn[10], mn[11]]) as usize;
+    if ifd_off + 2 > mn.len() {
+        return None;
+    }
+    let count = u16::from_le_bytes([mn[ifd_off], mn[ifd_off + 1]]) as usize;
+
+    let mut recipe = FujiRecipe {
+        exposure_comp,
+        ..Default::default()
+    };
+
+    let mut wb_code: Option<u16> = None;
+    let mut color_temp: Option<u16> = None;
+    let mut dr_setting: Option<u16> = None;
+    let mut dev_dr: Option<u16> = None;
+    let mut grain_rough: Option<u16> = None;
+    let mut grain_size: Option<u16> = None;
+    let mut sat_raw: Option<u16> = None;
+
+    let mut pos = ifd_off + 2;
+    for _ in 0..count {
+        if pos + 12 > mn.len() {
+            break;
+        }
+        let tag = u16::from_le_bytes([mn[pos], mn[pos + 1]]);
+        let typ = u16::from_le_bytes([mn[pos + 2], mn[pos + 3]]);
+        let cnt = u32::from_le_bytes([mn[pos + 4], mn[pos + 5], mn[pos + 6], mn[pos + 7]]);
+        let val_bytes = [mn[pos + 8], mn[pos + 9], mn[pos + 10], mn[pos + 11]];
+        let val_u32 = u32::from_le_bytes(val_bytes);
+        let val_u16 = u16::from_le_bytes([val_bytes[0], val_bytes[1]]);
+        let val_i32 = i32::from_le_bytes(val_bytes);
+        pos += 12;
+
+        match tag {
+            0x1001 if typ == 3 && cnt == 1 => {
+                recipe.sharpness = decode_fuji_sharpness(val_u16).map(str::to_string);
+            }
+            0x1002 if typ == 3 && cnt == 1 => {
+                wb_code = Some(val_u16);
+            }
+            0x1003 if typ == 3 && cnt == 1 => {
+                sat_raw = Some(val_u16);
+            }
+            0x1005 if typ == 3 && cnt == 1 => {
+                color_temp = Some(val_u16);
+            }
+            0x100A if typ == 9 && cnt == 2 => {
+                let off = val_u32 as usize;
+                if off + 8 <= mn.len() {
+                    let r = i32::from_le_bytes([mn[off], mn[off + 1], mn[off + 2], mn[off + 3]]);
+                    let b = i32::from_le_bytes([mn[off + 4], mn[off + 5], mn[off + 6], mn[off + 7]]);
+                    let r_step = r / 20;
+                    let b_step = b / 20;
+                    if r_step != 0 || b_step != 0 {
+                        recipe.wb_shift = Some(format!("R:{r_step:+} B:{b_step:+}"));
+                    }
+                }
+            }
+            0x100E if typ == 3 && cnt == 1 => {
+                recipe.noise_reduction = decode_fuji_high_iso_nr(val_u16).map(str::to_string);
+            }
+            0x100F if typ == 9 && cnt == 1 => {
+                let c = val_i32 / 1000;
+                recipe.clarity = Some(format_signed_int(c));
+            }
+            0x1040 if typ == 9 && cnt == 1 => {
+                recipe.shadow_tone = Some(format_fuji_tone(val_i32));
+            }
+            0x1041 if typ == 9 && cnt == 1 => {
+                recipe.highlight_tone = Some(format_fuji_tone(val_i32));
+            }
+            0x1047 if (typ == 3 || typ == 9) && cnt == 1 => {
+                let v = if typ == 3 { val_u16 } else { val_u32 as u16 };
+                grain_rough = Some(v);
+            }
+            0x104C if (typ == 3 || typ == 9) && cnt == 1 => {
+                let v = if typ == 3 { val_u16 } else { val_u32 as u16 };
+                grain_size = Some(v);
+            }
+            0x1048 if (typ == 3 || typ == 9) && cnt == 1 => {
+                let v = if typ == 3 { val_u16 } else { val_u32 as u16 };
+                recipe.color_chrome = decode_fuji_strength(v).map(str::to_string);
+            }
+            0x104E if (typ == 3 || typ == 9) && cnt == 1 => {
+                let v = if typ == 3 { val_u16 } else { val_u32 as u16 };
+                recipe.color_chrome_blue = decode_fuji_strength(v).map(str::to_string);
+            }
+            0x1400 if typ == 3 && cnt == 1 => {
+                dr_setting = Some(val_u16);
+            }
+            0x1401 if typ == 3 && cnt == 1 => {
+                recipe.film_simulation = decode_fuji_film_mode(val_u16).map(str::to_string);
+            }
+            0x1403 if typ == 3 && cnt == 1 => {
+                dev_dr = Some(val_u16);
+            }
+            _ => {}
+        }
+    }
+
+    // Saturation tag also encodes Monochrome / Acros film simulations when FilmMode is absent.
+    if let Some(sat) = sat_raw {
+        if let Some(bw_sim) = decode_fuji_bw_simulation(sat) {
+            if recipe.film_simulation.is_none() {
+                recipe.film_simulation = Some(bw_sim.to_string());
+            }
+        } else if let Some(col) = decode_fuji_color(sat) {
+            recipe.color = Some(col.to_string());
+        }
+    }
+
+    if let Some(wb) = wb_code {
+        let wb_name = if wb == 0x0FE0 {
+            match color_temp {
+                Some(k) if k > 0 => format!("{k}K"),
+                _ => "Kelvin".to_string(),
+            }
+        } else {
+            decode_fuji_wb(wb).to_string()
+        };
+        recipe.white_balance = Some(wb_name);
+    }
+
+    recipe.dynamic_range = match (dev_dr, dr_setting) {
+        (Some(dr), _) if dr > 0 => Some(format!("DR{dr}")),
+        (None, Some(1)) => Some("DR100".to_string()),
+        (None, Some(3)) => Some("DR-Auto".to_string()),
+        _ => None,
+    };
+
+    if let Some(rough) = grain_rough {
+        recipe.grain = match rough {
+            0 => Some("Off".to_string()),
+            r => {
+                let r_str = decode_fuji_strength(r).unwrap_or("On");
+                let s_str = match grain_size {
+                    Some(16) => Some("Small"),
+                    Some(32) => Some("Large"),
+                    _ => None,
+                };
+                Some(match s_str {
+                    Some(sz) => format!("{r_str} · {sz}"),
+                    None => r_str.to_string(),
+                })
+            }
+        };
+    }
+
+    if recipe.has_any() {
+        Some(recipe)
+    } else {
+        None
+    }
+}
+
+fn decode_fuji_film_mode(v: u16) -> Option<&'static str> {
+    match v {
+        0x0000 => Some("Provia"),
+        0x0100 => Some("Studio Portrait"),
+        0x0110 => Some("Studio Portrait+"),
+        0x0120 => Some("Astia"),
+        0x0130 => Some("Studio Portrait Sharp"),
+        0x0200 | 0x0400 => Some("Velvia"),
+        0x0300 => Some("Studio Portrait Ex"),
+        0x0500 => Some("Pro Neg. Std"),
+        0x0501 => Some("Pro Neg. Hi"),
+        0x0600 => Some("Classic Chrome"),
+        0x0700 => Some("Eterna"),
+        0x0800 => Some("Classic Negative"),
+        0x0900 => Some("Bleach Bypass"),
+        0x0A00 => Some("Nostalgic Neg"),
+        0x0B00 => Some("Reala Ace"),
+        _ => None,
+    }
+}
+
+fn decode_fuji_bw_simulation(v: u16) -> Option<&'static str> {
+    match v {
+        0x0300 => Some("Monochrome"),
+        0x0301 => Some("Monochrome + R"),
+        0x0302 => Some("Monochrome + Ye"),
+        0x0303 => Some("Monochrome + G"),
+        0x0310 => Some("Sepia"),
+        0x0500 => Some("Acros"),
+        0x0501 => Some("Acros + R"),
+        0x0502 => Some("Acros + Ye"),
+        0x0503 => Some("Acros + G"),
+        _ => None,
+    }
+}
+
+fn decode_fuji_color(v: u16) -> Option<&'static str> {
+    match v {
+        0x0000 => Some("0"),
+        0x0080 => Some("+1"),
+        0x00C0 => Some("+2"),
+        0x00E0 => Some("+3"),
+        0x0100 => Some("+4"),
+        0x0180 => Some("-1"),
+        0x0200 => Some("-2"),
+        0x04C0 => Some("-3"),
+        0x04E0 => Some("-4"),
+        _ => None,
+    }
+}
+
+fn decode_fuji_sharpness(v: u16) -> Option<&'static str> {
+    match v {
+        0x0000 => Some("-4"),
+        0x0001 => Some("-3"),
+        0x0002 => Some("-2"),
+        0x0082 => Some("-1"),
+        0x0003 => Some("0"),
+        0x0084 => Some("+1"),
+        0x0004 => Some("+2"),
+        0x0005 => Some("+3"),
+        0x0006 => Some("+4"),
+        _ => None,
+    }
+}
+
+fn decode_fuji_high_iso_nr(v: u16) -> Option<&'static str> {
+    match v {
+        0x0000 => Some("0"),
+        0x0180 => Some("+1"),
+        0x0100 => Some("+2"),
+        0x0300 => Some("+3"),
+        0x0320 => Some("+4"),
+        0x0280 => Some("-1"),
+        0x0200 => Some("-2"),
+        0x02C0 => Some("-3"),
+        0x02E0 => Some("-4"),
+        _ => None,
+    }
+}
+
+fn decode_fuji_wb(v: u16) -> &'static str {
+    match v {
+        0x0000 => "Auto",
+        0x0001 => "Auto (White Pri.)",
+        0x0002 => "Auto (Ambience)",
+        0x0100 => "Daylight",
+        0x0200 => "Shade",
+        0x0300 => "Fluorescent 1",
+        0x0301 => "Fluorescent 2",
+        0x0302 => "Fluorescent 3",
+        0x0400 => "Incandescent",
+        0x0500 => "Underwater",
+        0x0F00 => "Custom 1",
+        0x0F01 => "Custom 2",
+        0x0F02 => "Custom 3",
+        _ => "Auto",
+    }
+}
+
+fn decode_fuji_strength(v: u16) -> Option<&'static str> {
+    match v {
+        0 => Some("Off"),
+        32 => Some("Weak"),
+        64 => Some("Strong"),
+        _ => None,
+    }
+}
+
+fn format_fuji_tone(raw: i32) -> String {
+    let stops = -(raw as f32) / 16.0;
+    if stops.abs() < 0.05 {
+        "0".to_string()
+    } else if (stops - stops.round()).abs() < 0.05 {
+        format!("{:+.0}", stops.round())
+    } else {
+        format!("{stops:+.1}")
+    }
+}
+
+fn format_signed_int(v: i32) -> String {
+    if v == 0 {
+        "0".to_string()
+    } else {
+        format!("{v:+}")
+    }
 }
 
 fn clean_exif_str(raw: &str) -> String {
@@ -969,5 +1317,36 @@ mod tests {
         assert!(decode_file(&jpg_path, DecodeVariant::Standard, 8192).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_fujifilm_makernote_recipe() {
+        // Minimal valid FUJIFILM MakerNote IFD with FilmMode=Classic Negative (0x800),
+        // HighlightTone=32 (-2), ShadowTone=-16 (+1), Color=0xE0 (+3), Clarity=-4000 (-4).
+        let mut mn = Vec::new();
+        mn.extend_from_slice(b"FUJIFILM");
+        mn.extend_from_slice(&12u32.to_le_bytes()); // IFD offset
+        mn.extend_from_slice(&5u16.to_le_bytes()); // 5 entries
+        let entries: [(u16, u16, u32, [u8; 4]); 5] = [
+            (0x1401, 3, 1, 0x0800u32.to_le_bytes()),
+            (0x1041, 9, 1, 32i32.to_le_bytes()),
+            (0x1040, 9, 1, (-16i32).to_le_bytes()),
+            (0x1003, 3, 1, 0x00E0u32.to_le_bytes()),
+            (0x100F, 9, 1, (-4000i32).to_le_bytes()),
+        ];
+        for (tag, typ, cnt, val) in entries {
+            mn.extend_from_slice(&tag.to_le_bytes());
+            mn.extend_from_slice(&typ.to_le_bytes());
+            mn.extend_from_slice(&cnt.to_le_bytes());
+            mn.extend_from_slice(&val);
+        }
+
+        let recipe = parse_fuji_makernote(&mn, Some("+0.3 EV".into())).expect("recipe parsed");
+        assert_eq!(recipe.film_simulation.as_deref(), Some("Classic Negative"));
+        assert_eq!(recipe.highlight_tone.as_deref(), Some("-2"));
+        assert_eq!(recipe.shadow_tone.as_deref(), Some("+1"));
+        assert_eq!(recipe.color.as_deref(), Some("+3"));
+        assert_eq!(recipe.clarity.as_deref(), Some("-4"));
+        assert_eq!(recipe.exposure_comp.as_deref(), Some("+0.3 EV"));
     }
 }

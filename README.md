@@ -59,7 +59,8 @@ Opening folders from modern Fujifilm cameras (such as **X100VI / X-T5 / X-H2**, 
   - **Zero-cost GPU EXIF & manual rotation (0 ms, 0 bytes copied on CPU):** portrait images never allocate or rotate pixels on the CPU.
 - **Native PNG & WebP support** with a subtle dark checkerboard backdrop for transparent images.
 - **Async directory scanning & lean cache:** displays the target file immediately even on SD cards with thousands of files, capped at **220 MiB RAM** and **4 GPU textures**.
-- **Distraction-free UI:** clean bottom EXIF bar (`I`), quick GPU rotate buttons (`↺` / `↻`), and a compact semi-transparent side shortcut legend (`H`).
+- **Native Fujifilm Film Simulation Recipe inspector (`P`):** reads the `FUJIFILM` EXIF `MakerNote` (0 ms overhead) on both `.JPG` and `.RAF` files to display Film Simulation (Classic Negative, Reala Ace, Nostalgic Neg, Acros, Classic Chrome, etc.), Dynamic Range, White Balance + R/B shift, Highlight/Shadow tone, Color, Sharpness, High ISO NR, Clarity, Grain, and Color Chrome effects.
+- **Distraction-free UI:** clean bottom EXIF bar (`I`), quick GPU rotate buttons (`↺` / `↻`), clickable Fuji recipe pill (`P`), and an ultra-compact semi-transparent side shortcut legend (`H`).
 
 ---
 
@@ -155,6 +156,7 @@ A **compact, semi-transparent shortcut legend** sits unobtrusively in the bottom
 | `Home` / `End` | First / last photo |
 | `R` or click `[JPG]` / `[RAF]` | Toggle between `.JPG` and `.RAF` on pairs (preserves zoom, pan & rotation) |
 | `D` or click RAW badge | Cycle `.RAF` mode: *Fast Real RAW (~10 MP)* → *Full 1:1 RAW (40 MP)* → *Fuji Preview* |
+| `P` or click `● Film Sim` pill | Toggle Fujifilm Recipe card (shown whenever EXIF MakerNote contains recipe data) |
 | `M` | Cycle folder filter: *Grouped (JPG+RAF)* → *All* → *JPG only* → *RAF only* |
 | `[` / `]` (or `,` / `.`) and `↺` / `↻` buttons | Rotate view 90° on GPU (visual only, never modifies files) |
 | Mouse wheel / `+` / `-` | Smooth cursor-anchored zoom (auto-upgrades 40 MP JPEGs to 1:1 past 55%) |
