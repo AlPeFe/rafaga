@@ -24,7 +24,7 @@ Los visores genéricos de escritorio en Linux (como Gwenview) suelen congelarse 
   3. Con la tecla **`D`** alternas entre **RAW real rápido (~10 MP)**, **RAW real 1:1 (40 MP completo)** o **Preview Fuji**.
 - **Emparejamiento inteligente `JPG + RAF`:** agrupa automáticamente pares (`DSCF1672.JPG` + `DSCF1672.RAF`) para no ver cada foto duplicada. Al pulsar **`R`** (o hacer clic en `[JPG]` / `[RAF]` en la esquina) alternas al instante conservando zoom, pan y rotación.
 - **Sin cuello de botella al navegar en `.JPG`:** cuando navegas en `.JPG`, nunca lee los 84 MB de los `.RAF` vecinos en segundo plano.
-- **Renderizado en GPU (OpenGL nativo en Wayland y X11):** zoom fluido anclado al cursor, pan suave, rotación instantánea de 90° en GPU sin tocar el disco y fondo ajedrezado sutil para transparencias PNG/WebP.
+- **Renderizado en GPU (OpenGL nativo en Wayland y X11) con mipmaps trilineales (`GL_LINEAR_MIPMAP_LINEAR`):** reescalado fiel sin *aliasing* ni grano exagerado en fotos de 40 MP, zoom fluido anclado al cursor, nitidez 1:1 intacta al 100%, rotación instantánea de 90° en GPU sin tocar el disco y fondo ajedrezado sutil para transparencias PNG/WebP.
 - **Decodificación JPEG SIMD (`zune-jpeg`)** en Rust puro con rotación EXIF automática y precarga en caché acotada.
 
 ---
@@ -35,18 +35,18 @@ Mediciones reales en **Linux / KDE Plasma (Wayland)** sobre una tarjeta SD real 
 
 > Metodología: tiempo de pared (*wall time*) desde el lanzamiento del proceso hasta completar lectura, decodificación, subida a GPU y reposo de CPU + I/O (mediana en caliente; se incluyen mediciones en frío desde la SD).
 
-### 1. Comparativa completa por formato (mediana en caliente)
+### 1. Comparativa completa por formato (mediana de 3 pasadas en caliente, con mipmaps trilineales activos)
 
 | Escenario | Visor | Tiempo total | CPU total (todos los núcleos) | Pico RAM (`VmHWM`) | Mejora de `rafaga` |
 | --- | --- | ---: | ---: | ---: | --- |
-| **84 MB `.RAF` RAW real (SD 1.342 arch.)** | **`rafaga v0.2`** | **459 ms** *(RAW actual + siguiente + JPG par)* | **1.390 ms** | **807 MB** | **11× más rápido** · **25× menos CPU** |
-| **84 MB `.RAF` RAW real (SD 1.342 arch.)** | `Gwenview` | 5.061 ms | 34.920 ms | 1.198 MB | — |
-| **25 MB `.JPG` 40 MP (SD 1.342 arch.)** | **`rafaga v0.2`** | **525 ms** *(con precarga ±1)* | **915 ms** | **812 MB** | **9,6× más rápido** · **38× menos CPU** |
-| **25 MB `.JPG` 40 MP (SD 1.342 arch.)** | `Gwenview` | 5.041 ms | 34.545 ms | 1.418 MB | — |
-| **4K PNG (solo, `3840×2560`)** | **`rafaga v0.2`** | **184 ms** | **175 ms** | **181 MB** | **2,9× más rápido** |
-| **4K PNG (solo, `3840×2560`)** | `Gwenview` | 539 ms | 470 ms | 238 MB | — |
-| **4K WebP (solo, `3840×2560`)** | **`rafaga v0.2`** | **305 ms** | **300 ms** | **183 MB** | **2,6× más rápido** |
-| **4K WebP (solo, `3840×2560`)** | `Gwenview` | 783 ms | 480 ms | 247 MB | — |
+| **83,6 MB `.RAF` RAW real (SD 1.342 arch.)** | **`rafaga v0.2`** | **484 ms** *(RAW actual + siguiente + JPG par)* | **1.490 ms** | **818 MB** | **10,3× más rápido** · **22,6× menos CPU** |
+| **83,6 MB `.RAF` RAW real (SD 1.342 arch.)** | `Gwenview` | 4.982 ms | 33.700 ms | 1.175 MB | — |
+| **24,8 MB `.JPG` 40 MP (SD 1.342 arch.)** | **`rafaga v0.2`** | **542 ms** *(con precarga ±1)* | **1.020 ms** | **904 MB** | **9,3× más rápido** · **33,6× menos CPU** |
+| **24,8 MB `.JPG` 40 MP (SD 1.342 arch.)** | `Gwenview` | 5.026 ms | 34.240 ms | 1.409 MB | — |
+| **4K PNG (solo, `3840×2560`)** | **`rafaga v0.2`** | **183 ms** | **180 ms** | **216 MB** | **2,9× más rápido** |
+| **4K PNG (solo, `3840×2560`)** | `Gwenview` | 539 ms | 450 ms | 232 MB | — |
+| **4K WebP (solo, `3840×2560`)** | **`rafaga v0.2`** | **305 ms** | **310 ms** | **229 MB** | **1,9× más rápido** |
+| **4K WebP (solo, `3840×2560`)** | `Gwenview` | 589 ms | 420 ms | 230 MB | — |
 
 ### 2. Modo ultra-ligero / preview `.RAF` y apertura en frío desde tarjeta SD
 
