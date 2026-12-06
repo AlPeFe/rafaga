@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use eframe::glow::HasContext;
@@ -13,7 +14,7 @@ use crate::cache::{CacheKey, CacheResult, ImageCache};
 use crate::decoder::{DecodeVariant, DecodedImage, ImageFormat, RafMode};
 use crate::library::{PhotoLibrary, ViewMode};
 
-const MAX_GPU_TEXTURES: usize = 6;
+const MAX_GPU_TEXTURES: usize = 4;
 const BG_COLOR: Color32 = Color32::from_rgb(17, 18, 20);
 const PILL_BG: Color32 = Color32::from_rgba_premultiplied(15, 16, 19, 220);
 const ACCENT_JPG: Color32 = Color32::from_rgb(90, 190, 255);
@@ -34,11 +35,13 @@ struct Toast {
 
 pub struct RafagaApp {
     library: PhotoLibrary,
+    pending_scan: Option<mpsc::Receiver<PhotoLibrary>>,
     cache: ImageCache,
     gpu_textures: HashMap<CacheKey, GpuTexEntry>,
     gpu_tick: u64,
     active_displayed: Option<CacheKey>,
     focus_changed_at: Instant,
+    want_full_jpeg: bool,
 
     // RAF decode preference (default: fast real unbaked RAW with instant progressive preview)
     raf_mode: RafMode,
@@ -70,27 +73,40 @@ impl RafagaApp {
         let cache = ImageCache::new(max_texture_dim, Some(cc.egui_ctx.clone()));
         let raf_mode = RafMode::RawFast;
 
-        // Kick off decoding of the requested file immediately before scanning the directory.
-        if let Some(ref target) = initial_target {
-            if target.is_file() {
+        // Start decoding the exact requested file immediately AND scan the folder on a background thread
+        // so even a 10,000-file SD card never delays the first frame.
+        let (library, pending_scan) = match initial_target {
+            Some(ref target) if target.is_file() => {
                 let canon = std::fs::canonicalize(target).unwrap_or_else(|_| target.clone());
                 let primary = primary_requests_for(&canon, raf_mode);
                 cache.request_focus(&primary, &[]);
-            }
-        }
 
-        let library = match initial_target {
-            Some(ref path) => PhotoLibrary::open(path),
-            None => PhotoLibrary::empty(),
+                let single = PhotoLibrary::single_file(&canon);
+                let scan_target = canon.clone();
+                let repaint_ctx = cc.egui_ctx.clone();
+                let (tx, rx) = mpsc::channel();
+                let _ = thread::Builder::new()
+                    .name("rafaga-scan".into())
+                    .spawn(move || {
+                        let full_lib = PhotoLibrary::open(&scan_target);
+                        let _ = tx.send(full_lib);
+                        repaint_ctx.request_repaint();
+                    });
+                (single, Some(rx))
+            }
+            Some(ref dir) => (PhotoLibrary::open(dir), None),
+            None => (PhotoLibrary::empty(), None),
         };
 
         let mut app = Self {
             library,
+            pending_scan,
             cache,
             gpu_textures: HashMap::new(),
             gpu_tick: 0,
             active_displayed: None,
             focus_changed_at: Instant::now(),
+            want_full_jpeg: false,
             raf_mode,
             fit_to_window: true,
             zoom_rel_fit: 1.0,
@@ -102,7 +118,9 @@ impl RafagaApp {
             toast: None,
             last_title: String::new(),
         };
-        app.schedule_current();
+        if app.pending_scan.is_none() {
+            app.schedule_current();
+        }
         app
     }
 
@@ -110,6 +128,7 @@ impl RafagaApp {
         self.cache.clear();
         self.gpu_textures.clear();
         self.active_displayed = None;
+        self.pending_scan = None;
         self.library = PhotoLibrary::open(path);
         self.reset_view();
         self.schedule_current();
@@ -117,9 +136,10 @@ impl RafagaApp {
 
     fn schedule_current(&mut self) {
         self.focus_changed_at = Instant::now();
+        self.want_full_jpeg = false;
         if let Some(current) = self.library.current_path().cloned() {
             let primary = primary_requests_for(&current, self.raf_mode);
-            let prefetch = self.library.prefetch_requests(self.raf_mode);
+            let prefetch = self.library.prefetch_requests();
             self.cache.request_focus(&primary, &prefetch);
         }
     }
@@ -366,6 +386,12 @@ impl RafagaApp {
                     self.fit_to_window = false;
                     self.zoom_rel_fit = (target_scale / fit_scale).clamp(0.1, 32.0);
                     self.pan = Vec2::ZERO;
+                    if img.is_scaled_jpeg {
+                        self.want_full_jpeg = true;
+                        if let Some(p) = self.library.current_path().cloned() {
+                            self.cache.request_upgrade(&p, DecodeVariant::JpegFull);
+                        }
+                    }
                 }
             }
         }
@@ -464,6 +490,39 @@ impl RafagaApp {
                     }
                 }
             }
+            Some(ImageFormat::Jpeg) => {
+                // If user zoomed into a 40 MP JPEG, prefer full 1:1 once decoded.
+                if self.want_full_jpeg {
+                    let full_key = CacheKey {
+                        path: path.to_path_buf(),
+                        variant: DecodeVariant::JpegFull,
+                    };
+                    if let Some(CacheResult::Ready(decoded)) =
+                        self.cache.get(path, DecodeVariant::JpegFull)
+                    {
+                        let _ = self.get_or_upload_texture(ctx, &full_key, decoded);
+                        self.active_displayed = Some(full_key);
+                        return (None, false, false);
+                    }
+                }
+
+                let key = CacheKey {
+                    path: path.to_path_buf(),
+                    variant: DecodeVariant::Standard,
+                };
+                match self.cache.get(path, DecodeVariant::Standard) {
+                    Some(CacheResult::Ready(decoded)) => {
+                        let _ = self.get_or_upload_texture(ctx, &key, decoded);
+                        self.active_displayed = Some(key);
+                        (None, false, false)
+                    }
+                    Some(CacheResult::Error(err)) => {
+                        self.active_displayed = None;
+                        (Some(err), false, false)
+                    }
+                    None => (None, true, false),
+                }
+            }
             _ => {
                 let key = CacheKey {
                     path: path.to_path_buf(),
@@ -507,6 +566,16 @@ fn primary_requests_for(path: &Path, raf_mode: RafMode) -> Vec<(PathBuf, DecodeV
 impl eframe::App for RafagaApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.cache.set_repaint_ctx(ctx.clone());
+
+        // Merge background directory scan as soon as it completes (0-ms startup!).
+        if let Some(ref rx) = self.pending_scan {
+            if let Ok(full_lib) = rx.try_recv() {
+                self.library = full_lib;
+                self.pending_scan = None;
+                self.schedule_current();
+            }
+        }
+
         self.update_window_title(ctx);
 
         let panel_frame = egui::Frame::NONE.fill(BG_COLOR);
@@ -564,7 +633,9 @@ impl eframe::App for RafagaApp {
 
                 if let Some(ref disp_key) = self.active_displayed {
                     if let Some(entry) = self.gpu_textures.get(disp_key) {
-                        let tex_size = rotated_size(entry.handle.size_vec2(), self.rotation_quarters);
+                        let total_quarters =
+                            (entry.image.exif_quarters + self.rotation_quarters) % 4;
+                        let tex_size = rotated_size(entry.handle.size_vec2(), total_quarters);
                         let fit_scale = compute_fit_scale(rect.size(), tex_size);
                         let rel_zoom = if self.fit_to_window {
                             1.0
@@ -575,7 +646,6 @@ impl eframe::App for RafagaApp {
                         let img_center = rect.center() + self.pan;
                         let img_rect = Rect::from_center_size(img_center, draw_size);
 
-                        // Subtle dark checkerboard behind PNG/WebP so alpha transparency is clear.
                         if matches!(entry.image.format, ImageFormat::Png | ImageFormat::Webp) {
                             draw_alpha_backdrop(&painter, img_rect.intersect(rect));
                         }
@@ -584,7 +654,7 @@ impl eframe::App for RafagaApp {
                             &painter,
                             entry.handle.id(),
                             img_rect,
-                            self.rotation_quarters,
+                            total_quarters,
                         );
 
                         let eff_orig_w = if self.rotation_quarters % 2 == 1 {
@@ -595,6 +665,15 @@ impl eframe::App for RafagaApp {
                         let actual_pct = (draw_size.x * ctx.pixels_per_point()
                             / eff_orig_w.max(1) as f32)
                             * 100.0;
+
+                        // Automatically upgrade a DCT-1/2 40 MP JPEG to full 1:1 when zooming past 55%.
+                        if entry.image.is_scaled_jpeg && actual_pct > 55.0 && !self.want_full_jpeg {
+                            self.want_full_jpeg = true;
+                            if let Some(ref p) = current_path {
+                                self.cache.request_upgrade(p, DecodeVariant::JpegFull);
+                            }
+                        }
+
                         shown_info = Some((Arc::clone(&entry.image), actual_pct));
                     }
                 } else if let Some(ref err) = current_error {

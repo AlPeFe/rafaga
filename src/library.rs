@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::decoder::{DecodeVariant, ImageFormat, RafMode};
+use crate::decoder::{DecodeVariant, ImageFormat};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewMode {
@@ -121,6 +121,46 @@ impl PhotoLibrary {
             index: 0,
             mode: ViewMode::Grouped,
             prefer_raf: false,
+        }
+    }
+
+    /// Instant 1-entry library so the first image starts decoding immediately
+    /// while the full folder scan runs on a background thread.
+    pub fn single_file(target: &Path) -> Self {
+        let canonical = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+        let Some(fmt) = ImageFormat::from_path(&canonical) else {
+            return Self::empty();
+        };
+        let Some(rf) = make_raw_file(canonical, fmt) else {
+            return Self::empty();
+        };
+        let prefer_raf = fmt == ImageFormat::Raf;
+        let entry = match fmt {
+            ImageFormat::Jpeg => PhotoEntry {
+                stem: rf.stem_display.clone(),
+                jpg: Some(rf.path.clone()),
+                raf: None,
+                other: None,
+            },
+            ImageFormat::Raf => PhotoEntry {
+                stem: rf.stem_display.clone(),
+                jpg: None,
+                raf: Some(rf.path.clone()),
+                other: None,
+            },
+            ImageFormat::Png | ImageFormat::Webp => PhotoEntry {
+                stem: rf.stem_display.clone(),
+                jpg: None,
+                raf: None,
+                other: Some((rf.path.clone(), fmt)),
+            },
+        };
+        Self {
+            all_files: vec![rf],
+            entries: vec![entry],
+            index: 0,
+            mode: ViewMode::Grouped,
+            prefer_raf,
         }
     }
 
@@ -260,18 +300,17 @@ impl PhotoLibrary {
         self.mode
     }
 
-    /// Builds smart prefetch requests around the current photo.
-    /// Important: never prefetches heavy 84 MB RAW sensor decodes when the user is browsing JPGs.
-    pub fn prefetch_requests(&self, raf_mode: RafMode) -> Vec<(PathBuf, DecodeVariant)> {
-        let mut out = Vec::with_capacity(6);
+    /// Builds lean prefetch requests around the current photo.
+    /// Prefetches ONLY fast previews / DCT-1/2 JPEGs (never heavy 84 MB neighbor RAWs)
+    /// to keep RAM, CPU, and SD card I/O super low while keeping ←/→ and R instant.
+    pub fn prefetch_requests(&self) -> Vec<(PathBuf, DecodeVariant)> {
+        let mut out = Vec::with_capacity(4);
         let len = self.entries.len();
         if len == 0 {
             return out;
         }
 
-        // 1. Paired alternate of current photo:
-        //    - If viewing RAF -> prefetch paired JPG (Standard) so R back to JPG is 0 ms.
-        //    - If viewing JPG -> prefetch ONLY the fast embedded RafPreview (5 MB), NOT 84 MB RAW.
+        // 1. Paired alternate of current photo (fast JPG or 5 MB RAF preview).
         if let Some(alt) = self.current_alternate_path() {
             let var = match ImageFormat::from_path(alt) {
                 Some(ImageFormat::Raf) => DecodeVariant::RafPreview,
@@ -295,16 +334,6 @@ impl PhotoLibrary {
                     _ => DecodeVariant::Standard,
                 };
                 push_unique(&mut out, p.clone(), var);
-            }
-        }
-
-        // 3. If user is actively browsing RAFs in RawFast mode, warm the next (+1) real RAW too.
-        if self.prefer_raf && raf_mode == RafMode::RawFast && len > 1 {
-            let next_idx = (self.index + 1) % len;
-            if let Some(p) = self.entries[next_idx].active_path(true) {
-                if ImageFormat::from_path(p) == Some(ImageFormat::Raf) {
-                    push_unique(&mut out, p.clone(), DecodeVariant::RafRawFast);
-                }
             }
         }
 
@@ -580,7 +609,7 @@ mod tests {
         );
 
         // When viewing JPG, prefetch must NOT ask for heavy RafRawFast
-        let pref = lib.prefetch_requests(RafMode::RawFast);
+        let pref = lib.prefetch_requests();
         assert!(!pref.iter().any(|(_, v)| *v == DecodeVariant::RafRawFast));
         assert!(pref
             .iter()

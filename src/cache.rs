@@ -5,8 +5,8 @@ use std::thread;
 
 use crate::decoder::{DecodeVariant, DecodedImage, decode_file};
 
-const MAX_CACHE_ENTRIES: usize = 12;
-const MAX_CACHE_BYTES: usize = 448 * 1024 * 1024; // 448 MiB cap
+const MAX_CACHE_ENTRIES: usize = 8;
+const MAX_CACHE_BYTES: usize = 220 * 1024 * 1024; // 220 MiB lean RAM cap
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {
@@ -140,6 +140,26 @@ impl ImageCache {
         }
 
         if !st.queue.is_empty() {
+            cvar.notify_all();
+        }
+    }
+
+    /// Enqueues an on-demand high-priority variant (e.g. full 40 MP JPEG on zoom)
+    /// without clearing existing pinned items.
+    pub fn request_upgrade(&self, path: &Path, variant: DecodeVariant) {
+        let (lock, cvar) = &*self.shared;
+        let Ok(mut st) = lock.lock() else {
+            return;
+        };
+        let key = CacheKey {
+            path: path.to_path_buf(),
+            variant,
+        };
+        st.pinned.insert(key.clone());
+        let generation = st.generation;
+        let prev_len = st.queue.len();
+        enqueue_if_needed(&mut st, key, 0, generation);
+        if st.queue.len() > prev_len {
             cvar.notify_all();
         }
     }

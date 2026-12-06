@@ -1,13 +1,12 @@
 [package]
 name = "rafaga"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
-description = "Visor ultrarrápido y seguro de JPEG, Fujifilm RAF (RAW real), PNG y WebP en Rust"
+description = "Visor ultrarrápido y ligero de JPEG, Fujifilm RAF (RAW real), PNG y WebP en Rust"
 
 [dependencies]
 eframe = { version = "0.31", default-features = false, features = ["glow", "wayland", "x11", "default_fonts"] }
 egui = "0.31"
-zune-jpeg = "0.4"
 kamadak-exif = "0.6"
 image = { version = "0.25", default-features = false, features = ["png", "webp"] }
 

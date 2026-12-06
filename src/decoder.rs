@@ -1,4 +1,4 @@
-use std::ffi::CString;
+use std::ffi::{CString, c_void};
 use std::fs::File;
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::os::unix::ffi::OsStrExt;
@@ -6,31 +6,59 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-use egui::ColorImage;
+use egui::{Color32, ColorImage};
 use exif::{In, Tag, Value};
 use image::ImageFormat as ImgCrateFormat;
-use zune_jpeg::JpegDecoder;
-use zune_jpeg::zune_core::colorspace::ColorSpace;
-use zune_jpeg::zune_core::options::DecoderOptions;
 
 const RAF_MAGIC: &[u8; 16] = b"FUJIFILMCCD-RAW ";
 const RAF_HEADER_MIN_LEN: usize = 0x5C;
-/// Safety cap so a malformed file can never trigger an OOM allocation.
 const MAX_STANDARD_READ_BYTES: usize = 128 * 1024 * 1024;
 const FALLBACK_SCAN_BYTES: usize = 16 * 1024 * 1024;
 const EXIF_SNIFF_BYTES: usize = 128 * 1024;
+const MAX_DECODE_PIXELS: usize = 120_000_000;
+/// JPEGs larger than 4500px (e.g. 40 MP 7728x5152) use libjpeg-turbo's native DCT 1/2 scale
+/// (~3864x2576 = 10 MP, sharper than 4K) for fit-to-screen and upgrade to 1:1 on zoom.
+const FAST_JPEG_MAX_DIM: u32 = 4500;
+
+type RafagaAllocPixelsFn = extern "C" fn(ctx: *mut c_void, num_pixels: usize) -> *mut u8;
 
 #[repr(C)]
-struct RafRawResult {
-    rgba: *mut u8,
-    width: u32,
-    height: u32,
+struct RafagaDecodeOut {
+    out_width: u32,
+    out_height: u32,
+    orig_width: u32,
+    orig_height: u32,
     error: i32,
 }
 
 unsafe extern "C" {
-    fn rafaga_decode_raw(path: *const std::ffi::c_char, quality_mode: i32) -> RafRawResult;
-    fn rafaga_free_raw(res: RafRawResult);
+    fn rafaga_decode_jpeg(
+        data: *const u8,
+        len: usize,
+        max_dim_hint: u32,
+        alloc_fn: RafagaAllocPixelsFn,
+        alloc_ctx: *mut c_void,
+    ) -> RafagaDecodeOut;
+
+    fn rafaga_decode_raw(
+        path: *const std::ffi::c_char,
+        quality_mode: i32,
+        alloc_fn: RafagaAllocPixelsFn,
+        alloc_ctx: *mut c_void,
+    ) -> RafagaDecodeOut;
+}
+
+extern "C" fn alloc_color32_pixels(ctx: *mut c_void, num_pixels: usize) -> *mut u8 {
+    if ctx.is_null() || num_pixels == 0 || num_pixels > MAX_DECODE_PIXELS {
+        return std::ptr::null_mut();
+    }
+    let vec = unsafe { &mut *(ctx as *mut Vec<Color32>) };
+    vec.clear();
+    if vec.try_reserve_exact(num_pixels).is_err() {
+        return std::ptr::null_mut();
+    }
+    vec.resize(num_pixels, Color32::BLACK);
+    vec.as_mut_ptr() as *mut u8
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -69,11 +97,13 @@ impl ImageFormat {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DecodeVariant {
-    /// Standard decode for JPG, PNG, WebP.
+    /// Fast default decode: native DCT 1/2 (~10 MP) for >4500px JPEGs, 1:1 for PNG/WebP/smaller JPEGs.
     Standard,
+    /// Full 1:1 resolution JPEG decode (loaded automatically when zooming in on 40 MP JPEGs).
+    JpegFull,
     /// Instant embedded Fujifilm JPEG preview inside a .RAF (has camera film sim).
     RafPreview,
-    /// Fast real unbaked X-Trans RAW decode (~10 MP on 40 MP sensor, ~100 ms warm).
+    /// Fast real unbaked X-Trans RAW decode (~10 MP on 40 MP sensor, ~99 ms warm).
     RafRawFast,
     /// Full-resolution linear unbaked X-Trans RAW decode (40 MP, ~420 ms warm).
     RafRawFull,
@@ -151,8 +181,14 @@ impl ExifSummary {
 #[derive(Clone)]
 pub struct DecodedImage {
     pub color_image: Arc<ColorImage>,
+    /// Oriented original pixel width (e.g. 5152 for a portrait 40 MP photo).
     pub orig_width: usize,
+    /// Oriented original pixel height (e.g. 7728 for a portrait 40 MP photo).
     pub orig_height: usize,
+    /// Clockwise 90° steps from EXIF orientation (0..3), applied at 0 ms in GPU.
+    pub exif_quarters: u8,
+    /// True when a huge JPEG was decoded at DCT 1/2 scale and can upgrade to 1:1 on zoom.
+    pub is_scaled_jpeg: bool,
     pub file_size: u64,
     pub decode_ms: f32,
     pub format: ImageFormat,
@@ -162,18 +198,19 @@ pub struct DecodedImage {
 
 impl DecodedImage {
     pub fn approx_bytes(&self) -> usize {
-        self.color_image.pixels.len() * std::mem::size_of::<egui::Color32>()
+        self.color_image.pixels.len() * std::mem::size_of::<Color32>()
     }
 
     pub fn format_tag(&self) -> &'static str {
         match (self.format, self.variant) {
+            (ImageFormat::Jpeg, DecodeVariant::JpegFull) => "JPG 1:1",
             (ImageFormat::Jpeg, _) => "JPG",
             (ImageFormat::Png, _) => "PNG",
             (ImageFormat::Webp, _) => "WEBP",
             (ImageFormat::Raf, DecodeVariant::RafPreview) => "RAF preview",
             (ImageFormat::Raf, DecodeVariant::RafRawFast) => "RAF RAW real",
             (ImageFormat::Raf, DecodeVariant::RafRawFull) => "RAF RAW 1:1",
-            (ImageFormat::Raf, DecodeVariant::Standard) => "RAF",
+            (ImageFormat::Raf, _) => "RAF",
         }
     }
 }
@@ -196,22 +233,48 @@ pub fn decode_file(
 
     match format {
         ImageFormat::Jpeg => {
-            decode_jpeg_file(&mut file, file_size, max_texture_dim, t0)
+            let max_hint = match variant {
+                DecodeVariant::JpegFull => 0,
+                _ => FAST_JPEG_MAX_DIM,
+            };
+            decode_jpeg_file(&mut file, file_size, variant, max_hint, max_texture_dim, t0)
         }
-        ImageFormat::Png => {
-            decode_raster_file(&mut file, file_size, ImageFormat::Png, ImgCrateFormat::Png, max_texture_dim, t0)
-        }
-        ImageFormat::Webp => {
-            decode_raster_file(&mut file, file_size, ImageFormat::Webp, ImgCrateFormat::WebP, max_texture_dim, t0)
-        }
+        ImageFormat::Png => decode_raster_file(
+            &mut file,
+            file_size,
+            ImageFormat::Png,
+            ImgCrateFormat::Png,
+            max_texture_dim,
+            t0,
+        ),
+        ImageFormat::Webp => decode_raster_file(
+            &mut file,
+            file_size,
+            ImageFormat::Webp,
+            ImgCrateFormat::WebP,
+            max_texture_dim,
+            t0,
+        ),
         ImageFormat::Raf => match variant {
-            DecodeVariant::RafRawFast => {
-                decode_raf_real_raw(path, &mut file, file_size, 0, DecodeVariant::RafRawFast, max_texture_dim, t0)
-            }
-            DecodeVariant::RafRawFull => {
-                decode_raf_real_raw(path, &mut file, file_size, 1, DecodeVariant::RafRawFull, max_texture_dim, t0)
-            }
-            DecodeVariant::RafPreview | DecodeVariant::Standard => {
+            DecodeVariant::RafRawFast => decode_raf_real_raw(
+                path,
+                &mut file,
+                file_size,
+                0,
+                DecodeVariant::RafRawFast,
+                max_texture_dim,
+                t0,
+            ),
+            DecodeVariant::RafRawFull => decode_raf_real_raw(
+                path,
+                &mut file,
+                file_size,
+                1,
+                DecodeVariant::RafRawFull,
+                max_texture_dim,
+                t0,
+            ),
+            DecodeVariant::RafPreview | DecodeVariant::Standard | DecodeVariant::JpegFull => {
                 decode_raf_preview(&mut file, file_size, max_texture_dim, t0)
             }
         },
@@ -221,6 +284,8 @@ pub fn decode_file(
 fn decode_jpeg_file(
     file: &mut File,
     file_size: u64,
+    variant: DecodeVariant,
+    max_dim_hint: u32,
     max_texture_dim: usize,
     t0: Instant,
 ) -> Result<DecodedImage, String> {
@@ -236,7 +301,8 @@ fn decode_jpeg_file(
         None,
         file_size,
         ImageFormat::Jpeg,
-        DecodeVariant::Standard,
+        variant,
+        max_dim_hint,
         max_texture_dim,
         t0,
     )
@@ -255,9 +321,106 @@ fn decode_raf_preview(
         file_size,
         ImageFormat::Raf,
         DecodeVariant::RafPreview,
+        FAST_JPEG_MAX_DIM,
         max_texture_dim,
         t0,
     )
+}
+
+fn decode_jpeg_bytes(
+    jpeg_bytes: Vec<u8>,
+    raf_camera: Option<String>,
+    file_size: u64,
+    format: ImageFormat,
+    variant: DecodeVariant,
+    max_dim_hint: u32,
+    max_texture_dim: usize,
+    t0: Instant,
+) -> Result<DecodedImage, String> {
+    let (orientation, mut exif_summary) = parse_exif(&jpeg_bytes);
+    if exif_summary.camera.is_none() {
+        exif_summary.camera = raf_camera;
+    }
+
+    let mut pixels: Vec<Color32> = Vec::new();
+    let effective_hint = if max_dim_hint > 0 {
+        max_dim_hint.min(max_texture_dim.max(2048) as u32)
+    } else {
+        0
+    };
+
+    let out = unsafe {
+        rafaga_decode_jpeg(
+            jpeg_bytes.as_ptr(),
+            jpeg_bytes.len(),
+            effective_hint,
+            alloc_color32_pixels,
+            (&mut pixels as *mut Vec<Color32>).cast::<c_void>(),
+        )
+    };
+    drop(jpeg_bytes);
+
+    if out.error != 0 || pixels.is_empty() {
+        return Err(format!("Error decodificando JPEG (código {})", out.error));
+    }
+
+    let mut width = out.out_width as usize;
+    let mut height = out.out_height as usize;
+    let raw_orig_w = out.orig_width as usize;
+    let raw_orig_h = out.orig_height as usize;
+
+    let is_scaled_jpeg =
+        format == ImageFormat::Jpeg && (width < raw_orig_w || height < raw_orig_h);
+
+    // Zero-cost GPU EXIF rotation for all standard camera orientations (1, 3, 6, 8).
+    let exif_quarters = match orientation {
+        1 => 0,
+        6 => 1,
+        3 => 2,
+        8 => 3,
+        other => {
+            let (nw, nh, oriented) = apply_orientation_color32(&pixels, width, height, other);
+            width = nw;
+            height = nh;
+            pixels = oriented;
+            0
+        }
+    };
+
+    let safe_max = max_texture_dim.max(2048);
+    if width > safe_max || height > safe_max {
+        let (dw, dh, downscaled) = downscale_color32(&pixels, width, height, safe_max);
+        width = dw;
+        height = dh;
+        pixels = downscaled;
+    }
+
+    let (orig_width, orig_height) = if exif_quarters % 2 == 1 {
+        (raw_orig_h, raw_orig_w)
+    } else if matches!(orientation, 5 | 7) {
+        (raw_orig_h, raw_orig_w)
+    } else {
+        (raw_orig_w, raw_orig_h)
+    };
+
+    let color_image = ColorImage {
+        size: [width, height],
+        pixels,
+    };
+    let decode_ms = t0.elapsed().as_secs_f32() * 1000.0;
+
+    Ok(DecodedImage {
+        color_image: Arc::new(color_image),
+        orig_width,
+        orig_height,
+        exif_quarters,
+        is_scaled_jpeg,
+        file_size,
+        decode_ms,
+        format,
+        variant,
+        exif: exif_summary,
+    })
 }
 
 fn decode_raf_real_raw(
@@ -269,48 +432,49 @@ fn decode_raf_real_raw(
     max_texture_dim: usize,
     t0: Instant,
 ) -> Result<DecodedImage, String> {
-    // Quick read-only EXIF sniff from the first 128 KB of the embedded JPEG inside the RAF
-    // (takes <1 ms and gives full camera/lens/ISO/aperture/shutter metadata).
     let exif_summary = sniff_raf_exif(file, file_size);
 
     let c_path = CString::new(path.as_os_str().as_bytes())
         .map_err(|_| "Ruta inválida para decodificador RAW".to_string())?;
 
-    let raw_res = unsafe { rafaga_decode_raw(c_path.as_ptr(), quality_mode) };
-    let err_code = raw_res.error;
-    if err_code != 0 || raw_res.rgba.is_null() {
-        unsafe { rafaga_free_raw(raw_res) };
-        return Err(format!("libraw error {err_code}"));
+    let mut pixels: Vec<Color32> = Vec::new();
+    let out = unsafe {
+        rafaga_decode_raw(
+            c_path.as_ptr(),
+            quality_mode,
+            alloc_color32_pixels,
+            (&mut pixels as *mut Vec<Color32>).cast::<c_void>(),
+        )
+    };
+    if out.error != 0 || pixels.is_empty() {
+        return Err(format!("libraw error {}", out.error));
     }
 
-    let mut width = raw_res.width as usize;
-    let mut height = raw_res.height as usize;
-    let Some(byte_len) = width.checked_mul(height).and_then(|n| n.checked_mul(4)) else {
-        unsafe { rafaga_free_raw(raw_res) };
-        return Err("Dimensiones RAW inválidas".to_string());
-    };
-
-    let mut rgba = unsafe { std::slice::from_raw_parts(raw_res.rgba, byte_len).to_vec() };
-    unsafe { rafaga_free_raw(raw_res) };
-
+    let mut width = out.out_width as usize;
+    let mut height = out.out_height as usize;
     let orig_width = width;
     let orig_height = height;
 
     let safe_max = max_texture_dim.max(2048);
     if width > safe_max || height > safe_max {
-        let (dw, dh, downscaled) = downscale_to_fit(&rgba, width, height, safe_max);
+        let (dw, dh, downscaled) = downscale_color32(&pixels, width, height, safe_max);
         width = dw;
         height = dh;
-        rgba = downscaled;
+        pixels = downscaled;
     }
 
-    let color_image = ColorImage::from_rgba_unmultiplied([width, height], &rgba);
+    let color_image = ColorImage {
+        size: [width, height],
+        pixels,
+    };
     let decode_ms = t0.elapsed().as_secs_f32() * 1000.0;
 
     Ok(DecodedImage {
         color_image: Arc::new(color_image),
         orig_width,
         orig_height,
+        exif_quarters: 0, // libraw already applies RAW orientation
+        is_scaled_jpeg: false,
         file_size,
         decode_ms,
         format: ImageFormat::Raf,
@@ -343,110 +507,59 @@ fn decode_raster_file(
     let rgba_img = dyn_img.into_rgba8();
     let mut width = rgba_img.width() as usize;
     let mut height = rgba_img.height() as usize;
-    let mut rgba = rgba_img.into_raw();
+    let raw = rgba_img.into_raw();
 
-    if orientation != 1 {
-        let (new_w, new_h, oriented) = apply_orientation(&rgba, width, height, orientation);
-        width = new_w;
-        height = new_h;
-        rgba = oriented;
-    }
+    // PNG/WebP can have real transparency, so premultiply properly via ColorImage::from_rgba_unmultiplied.
+    let mut pixels = ColorImage::from_rgba_unmultiplied([width, height], &raw).pixels;
+    drop(raw);
 
-    let orig_width = width;
-    let orig_height = height;
+    let raw_orig_w = width;
+    let raw_orig_h = height;
+
+    let exif_quarters = match orientation {
+        1 => 0,
+        6 => 1,
+        3 => 2,
+        8 => 3,
+        other => {
+            let (nw, nh, oriented) = apply_orientation_color32(&pixels, width, height, other);
+            width = nw;
+            height = nh;
+            pixels = oriented;
+            0
+        }
+    };
 
     let safe_max = max_texture_dim.max(2048);
     if width > safe_max || height > safe_max {
-        let (dw, dh, downscaled) = downscale_to_fit(&rgba, width, height, safe_max);
+        let (dw, dh, downscaled) = downscale_color32(&pixels, width, height, safe_max);
         width = dw;
         height = dh;
-        rgba = downscaled;
+        pixels = downscaled;
     }
 
-    let color_image = ColorImage::from_rgba_unmultiplied([width, height], &rgba);
+    let (orig_width, orig_height) = if exif_quarters % 2 == 1 || matches!(orientation, 5 | 7) {
+        (raw_orig_h, raw_orig_w)
+    } else {
+        (raw_orig_w, raw_orig_h)
+    };
+
+    let color_image = ColorImage {
+        size: [width, height],
+        pixels,
+    };
     let decode_ms = t0.elapsed().as_secs_f32() * 1000.0;
 
     Ok(DecodedImage {
         color_image: Arc::new(color_image),
         orig_width,
         orig_height,
+        exif_quarters,
+        is_scaled_jpeg: false,
         file_size,
         decode_ms,
         format,
         variant: DecodeVariant::Standard,
-        exif: exif_summary,
-    })
-}
-
-fn decode_jpeg_bytes(
-    jpeg_bytes: Vec<u8>,
-    raf_camera: Option<String>,
-    file_size: u64,
-    format: ImageFormat,
-    variant: DecodeVariant,
-    max_texture_dim: usize,
-    t0: Instant,
-) -> Result<DecodedImage, String> {
-    let (orientation, mut exif_summary) = parse_exif(&jpeg_bytes);
-    if exif_summary.camera.is_none() {
-        exif_summary.camera = raf_camera;
-    }
-
-    let options = DecoderOptions::default()
-        .jpeg_set_out_colorspace(ColorSpace::RGBA)
-        .set_max_width(32768)
-        .set_max_height(32768);
-    let mut decoder = JpegDecoder::new_with_options(&jpeg_bytes, options);
-    let mut rgba = decoder
-        .decode()
-        .map_err(|e| format!("Error decodificando imagen: {e:?}"))?;
-    let info = decoder
-        .info()
-        .ok_or_else(|| "No se pudo obtener la resolución de la imagen".to_string())?;
-
-    let mut width = info.width as usize;
-    let mut height = info.height as usize;
-    drop(decoder);
-    drop(jpeg_bytes);
-
-    let expected_len = width
-        .checked_mul(height)
-        .and_then(|n| n.checked_mul(4))
-        .ok_or_else(|| "Dimensiones inválidas".to_string())?;
-    if rgba.len() < expected_len {
-        return Err("Buffer RGBA incompleto".to_string());
-    }
-    rgba.truncate(expected_len);
-
-    if orientation != 1 {
-        let (new_w, new_h, oriented) = apply_orientation(&rgba, width, height, orientation);
-        width = new_w;
-        height = new_h;
-        rgba = oriented;
-    }
-
-    let orig_width = width;
-    let orig_height = height;
-
-    let safe_max = max_texture_dim.max(2048);
-    if width > safe_max || height > safe_max {
-        let (dw, dh, downscaled) = downscale_to_fit(&rgba, width, height, safe_max);
-        width = dw;
-        height = dh;
-        rgba = downscaled;
-    }
-
-    let color_image = ColorImage::from_rgba_unmultiplied([width, height], &rgba);
-    let decode_ms = t0.elapsed().as_secs_f32() * 1000.0;
-
-    Ok(DecodedImage {
-        color_image: Arc::new(color_image),
-        orig_width,
-        orig_height,
-        file_size,
-        decode_ms,
-        format,
-        variant,
         exif: exif_summary,
     })
 }
@@ -501,7 +614,6 @@ fn read_raf_camera(header: &[u8; RAF_HEADER_MIN_LEN]) -> Option<String> {
     }
 }
 
-/// Extracts ONLY the embedded JPEG preview from a Fujifilm RAF file via header seek.
 fn extract_raf_jpeg(file: &mut File, file_size: u64) -> Result<(Vec<u8>, Option<String>), String> {
     if file_size < RAF_HEADER_MIN_LEN as u64 {
         return Err("Archivo RAF demasiado pequeño o corrupto".to_string());
@@ -668,12 +780,17 @@ fn clean_exif_str(raw: &str) -> String {
     raw.trim().trim_matches('"').trim().to_string()
 }
 
-fn apply_orientation(src: &[u8], w: usize, h: usize, orientation: u32) -> (usize, usize, Vec<u8>) {
+fn apply_orientation_color32(
+    src: &[Color32],
+    w: usize,
+    h: usize,
+    orientation: u32,
+) -> (usize, usize, Vec<Color32>) {
     let (dst_w, dst_h) = match orientation {
         5 | 6 | 7 | 8 => (h, w),
         _ => (w, h),
     };
-    let mut dst = vec![0u8; dst_w * dst_h * 4];
+    let mut dst = vec![Color32::BLACK; dst_w * dst_h];
 
     for y in 0..h {
         let src_row = y * w;
@@ -688,32 +805,31 @@ fn apply_orientation(src: &[u8], w: usize, h: usize, orientation: u32) -> (usize
                 8 => (y, w - 1 - x),
                 _ => (x, y),
             };
-            let s = (src_row + x) * 4;
-            let d = (dy * dst_w + dx) * 4;
-            dst[d..d + 4].copy_from_slice(&src[s..s + 4]);
+            dst[dy * dst_w + dx] = src[src_row + x];
         }
     }
 
     (dst_w, dst_h, dst)
 }
 
-fn downscale_to_fit(src: &[u8], w: usize, h: usize, max_dim: usize) -> (usize, usize, Vec<u8>) {
+fn downscale_color32(
+    src: &[Color32],
+    w: usize,
+    h: usize,
+    max_dim: usize,
+) -> (usize, usize, Vec<Color32>) {
     let scale = (max_dim as f64 / w as f64).min(max_dim as f64 / h as f64);
     let dst_w = ((w as f64 * scale).round() as usize).max(1);
     let dst_h = ((h as f64 * scale).round() as usize).max(1);
-    let mut dst = vec![0u8; dst_w * dst_h * 4];
+    let mut dst = vec![Color32::BLACK; dst_w * dst_h];
 
     for dy in 0..dst_h {
-        let sy = ((dy as f64 + 0.5) / scale).floor() as usize;
-        let sy = sy.min(h - 1);
+        let sy = (((dy as f64 + 0.5) / scale).floor() as usize).min(h - 1);
         let src_row = sy * w;
         let dst_row = dy * dst_w;
         for dx in 0..dst_w {
-            let sx = ((dx as f64 + 0.5) / scale).floor() as usize;
-            let sx = sx.min(w - 1);
-            let s = (src_row + sx) * 4;
-            let d = (dst_row + dx) * 4;
-            dst[d..d + 4].copy_from_slice(&src[s..s + 4]);
+            let sx = (((dx as f64 + 0.5) / scale).floor() as usize).min(w - 1);
+            dst[dst_row + dx] = src[src_row + sx];
         }
     }
 
@@ -773,16 +889,16 @@ mod tests {
 
     #[test]
     fn orientation_90_cw_swaps_dims() {
-        let src = vec![255, 0, 0, 255, 0, 255, 0, 255];
-        let (nw, nh, out) = apply_orientation(&src, 2, 1, 6);
+        let src = vec![Color32::RED, Color32::GREEN];
+        let (nw, nh, out) = apply_orientation_color32(&src, 2, 1, 6);
         assert_eq!((nw, nh), (1, 2));
-        assert_eq!(&out[0..4], &[255, 0, 0, 255]);
-        assert_eq!(&out[4..8], &[0, 255, 0, 255]);
+        assert_eq!(out[0], Color32::RED);
+        assert_eq!(out[1], Color32::GREEN);
     }
 
     #[test]
     fn decodes_synthetic_fuji_raf_preview_safely() {
-        let dir = std::env::temp_dir().join("rafaga_test_raf_v2");
+        let dir = std::env::temp_dir().join("rafaga_test_raf_v3");
         let _ = std::fs::create_dir_all(&dir);
         let raf_path = dir.join("DSCF0001.RAF");
 
@@ -807,7 +923,6 @@ mod tests {
         assert_eq!(decoded.variant, DecodeVariant::RafPreview);
         assert_eq!(decoded.exif.camera.as_deref(), Some("X100VI"));
 
-        // Corrupt payload -> libraw returns clean Err without crashing.
         assert!(decode_file(&raf_path, DecodeVariant::RafRawFast, 8192).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -815,7 +930,7 @@ mod tests {
 
     #[test]
     fn decodes_png_and_webp() {
-        let dir = std::env::temp_dir().join("rafaga_test_png_webp");
+        let dir = std::env::temp_dir().join("rafaga_test_png_webp_v3");
         let _ = std::fs::create_dir_all(&dir);
 
         let img = image::RgbaImage::from_pixel(4, 3, image::Rgba([40, 120, 220, 180]));
@@ -836,19 +951,22 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_raf_never_panics_or_ooms() {
-        let dir = std::env::temp_dir().join("rafaga_test_corrupt_v2");
+    fn corrupt_jpeg_and_raf_never_crash() {
+        let dir = std::env::temp_dir().join("rafaga_test_corrupt_v3");
         let _ = std::fs::create_dir_all(&dir);
         let raf_path = dir.join("BAD.RAF");
+        let jpg_path = dir.join("BAD.JPG");
 
         let mut bad = vec![0u8; 0x80];
         bad[0..16].copy_from_slice(RAF_MAGIC);
         bad[0x54..0x58].copy_from_slice(&0x60u32.to_be_bytes());
         bad[0x58..0x5C].copy_from_slice(&u32::MAX.to_be_bytes());
         std::fs::write(&raf_path, &bad).unwrap();
+        std::fs::write(&jpg_path, b"\xFF\xD8\xFF\xE0not a valid jpeg").unwrap();
 
         assert!(decode_file(&raf_path, DecodeVariant::RafPreview, 8192).is_err());
         assert!(decode_file(&raf_path, DecodeVariant::RafRawFast, 8192).is_err());
+        assert!(decode_file(&jpg_path, DecodeVariant::Standard, 8192).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

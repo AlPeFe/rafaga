@@ -25,27 +25,29 @@ Los visores genéricos de escritorio en Linux (como Gwenview) suelen congelarse 
 - **Emparejamiento inteligente `JPG + RAF`:** agrupa automáticamente pares (`DSCF1672.JPG` + `DSCF1672.RAF`) para no ver cada foto duplicada. Al pulsar **`R`** (o hacer clic en `[JPG]` / `[RAF]` en la esquina) alternas al instante conservando zoom, pan y rotación.
 - **Sin cuello de botella al navegar en `.JPG`:** cuando navegas en `.JPG`, nunca lee los 84 MB de los `.RAF` vecinos en segundo plano.
 - **Renderizado en GPU (OpenGL nativo en Wayland y X11) con mipmaps trilineales (`GL_LINEAR_MIPMAP_LINEAR`):** reescalado fiel sin *aliasing* ni grano exagerado en fotos de 40 MP, zoom fluido anclado al cursor, nitidez 1:1 intacta al 100%, rotación instantánea de 90° en GPU sin tocar el disco y fondo ajedrezado sutil para transparencias PNG/WebP.
-- **Decodificación JPEG SIMD (`zune-jpeg`)** en Rust puro con rotación EXIF automática y precarga en caché acotada.
+- **Motor zero-copy con `libjpeg-turbo` (AVX2) + escala DCT 1/2 progresiva:** los `.JPG` de 40 MP se decodifican directamente a 10 MP (más nítidos que un monitor 4K) escribiendo sin copias intermedias en el buffer final, y suben automáticamente a **40 MP 1:1** al hacer zoom (>55% o tecla `1`).
+- **Rotación EXIF en GPU (0 ms, 0 bytes en CPU):** las fotos verticales nunca se rotan en CPU ni duplican memoria.
+- **Escaneo de carpeta asíncrono y caché ligera:** abre la foto al instante mientras escanea carpetas de miles de archivos en segundo plano, con caché acotada a 220 MiB y 4 texturas GPU.
 
 ---
 
-## Benchmarks reales (`rafaga v0.2` vs `Gwenview 26.08.3`)
+## Benchmarks reales (`rafaga v0.3` vs `Gwenview 26.08.3`)
 
-Mediciones reales en **Linux / KDE Plasma (Wayland)** sobre una tarjeta SD real de **Fujifilm X100VI** (`DCIM/102_FUJI`: **1.342 archivos / 71 GB**, 669 pares `JPG+RAF` de **83,7 MB `.RAF`** + **25,7 MB `.JPG` de 40 MP**), más imágenes 4K en PNG y WebP.
+Mediciones reales en **Linux / KDE Plasma (Wayland)** sobre una tarjeta SD real de **Fujifilm X100VI** (`DCIM/102_FUJI`: **1.342 archivos / 71 GB**, 669 pares `JPG+RAF` de **83,6 MB `.RAF`** + **24,8 MB `.JPG` de 40 MP**), más imágenes 4K en PNG y WebP.
 
-> Metodología: tiempo de pared (*wall time*) desde el lanzamiento del proceso hasta completar lectura, decodificación, subida a GPU y reposo de CPU + I/O (mediana en caliente; se incluyen mediciones en frío desde la SD).
+> Metodología: tiempo de pared (*wall time*) desde el lanzamiento del proceso hasta completar lectura, decodificación, subida a GPU con mipmaps trilineales y reposo de CPU + I/O (mediana de 3 pasadas en caliente).
 
-### 1. Comparativa completa por formato (mediana de 3 pasadas en caliente, con mipmaps trilineales activos)
+### 1. Comparativa completa por formato (`v0.3` zero-copy + mipmaps trilineales)
 
-| Escenario | Visor | Tiempo total | CPU total (todos los núcleos) | Pico RAM (`VmHWM`) | Mejora de `rafaga` |
+| Escenario | Visor | Tiempo total | CPU total (todos los núcleos) | Pico RAM (`VmHWM`) | Mejora de `rafaga v0.3` |
 | --- | --- | ---: | ---: | ---: | --- |
-| **83,6 MB `.RAF` RAW real (SD 1.342 arch.)** | **`rafaga v0.2`** | **484 ms** *(RAW actual + siguiente + JPG par)* | **1.490 ms** | **818 MB** | **10,3× más rápido** · **22,6× menos CPU** |
+| **83,6 MB `.RAF` RAW real (SD 1.342 arch.)** | **`rafaga v0.3`** | **286 ms** *(RAW real + JPG par + vecinos ±1)* | **830 ms** | **477 MB** | **17,4× más rápido** · **40,6× menos CPU** · **2,5× menos RAM** |
 | **83,6 MB `.RAF` RAW real (SD 1.342 arch.)** | `Gwenview` | 4.982 ms | 33.700 ms | 1.175 MB | — |
-| **24,8 MB `.JPG` 40 MP (SD 1.342 arch.)** | **`rafaga v0.2`** | **542 ms** *(con precarga ±1)* | **1.020 ms** | **904 MB** | **9,3× más rápido** · **33,6× menos CPU** |
+| **24,8 MB `.JPG` 40 MP (SD 1.342 arch.)** | **`rafaga v0.3`** | **375 ms** *(con precarga ±1)* | **610 ms** | **391 MB** | **13,4× más rápido** · **56,1× menos CPU** · **3,6× menos RAM** |
 | **24,8 MB `.JPG` 40 MP (SD 1.342 arch.)** | `Gwenview` | 5.026 ms | 34.240 ms | 1.409 MB | — |
-| **4K PNG (solo, `3840×2560`)** | **`rafaga v0.2`** | **183 ms** | **180 ms** | **216 MB** | **2,9× más rápido** |
+| **4K PNG (solo, `3840×2560`)** | **`rafaga v0.3`** | **183 ms** | **180 ms** | **215 MB** | **2,9× más rápido** |
 | **4K PNG (solo, `3840×2560`)** | `Gwenview` | 539 ms | 450 ms | 232 MB | — |
-| **4K WebP (solo, `3840×2560`)** | **`rafaga v0.2`** | **305 ms** | **310 ms** | **229 MB** | **1,9× más rápido** |
+| **4K WebP (solo, `3840×2560`)** | **`rafaga v0.3`** | **314 ms** | **310 ms** | **217 MB** | **1,9× más rápido** |
 | **4K WebP (solo, `3840×2560`)** | `Gwenview` | 589 ms | 420 ms | 230 MB | — |
 
 ### 2. Modo ultra-ligero / preview `.RAF` y apertura en frío desde tarjeta SD
@@ -65,7 +67,7 @@ En modo preview (`D` → *Preview Fuji*, leyendo solo los ~5,3 MB del JPEG embeb
 
 1. **Demosaicing inteligente vs fuerza bruta:** Gwenview invoca `libraw` en demosaicing completo de 40 MP de múltiples pasadas (~34,5 s de CPU) en cada `.RAF`. `rafaga` muestra primero el preview embebido al instante y revela en paralelo el RAW real en modo rápido (~10 MP, ~99 ms warm) o lineal completo (40 MP, ~428 ms warm).
 2. **Aislamiento de `.RAF` al ver `.JPG`:** al abrir un `.JPG` en una carpeta con pares `JPG+RAF`, Gwenview precarga el `.RAF` adyacente (disparando 5 s y 1,4 GB de RAM). `rafaga` solo precarga vecinos `.JPG` y el preview ligero de 5 MB del `.RAF` par.
-3. **Motor SIMD + caché acotada en Rust:** `zune-jpeg` decodifica JPEGs de 40 MP en ~150–250 ms y la caché LRU mantiene las texturas en GPU para que alternar con `R` o pasar con `←`/`→` sea instantáneo.
+3. **Motor zero-copy AVX2 + rotación en GPU:** `libjpeg-turbo` y `libraw_r` escriben los píxeles directamente en el `Vec<Color32>` final sin copias intermedias ni rotación en CPU; los JPEGs de 40 MP decodifican a 10 MP por DCT 1/2 para ajustar a ventana (consumiendo 1/4 de RAM y VRAM) y suben a 40 MP completos automáticamente al hacer zoom.
 
 ---
 
@@ -96,6 +98,7 @@ Incluye una **leyenda compacta y semitransparente** en el lateral inferior derec
 
 ### Requisitos
 - Rust (`cargo` / `rustc`)
+- `libjpeg-turbo` (`libjpeg-turbo` en Arch/Fedora o `libturbojpeg0-dev`/`libjpeg-dev` en Debian/Ubuntu)
 - `libraw` (cabeceras y librería `libraw_r`, p. ej. `libraw` en Arch/Fedora o `libraw-dev` en Debian/Ubuntu)
 - Librerías estándar de Wayland / X11 + OpenGL
 
