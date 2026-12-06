@@ -174,52 +174,102 @@ A **compact, semi-transparent shortcut legend** sits unobtrusively in the bottom
 
 ### 1. System dependencies
 
+`ráfaga` compiles a small C shim against your system's `libjpeg-turbo` and `libraw` libraries (so you need Rust, a C compiler, and the development headers):
+
 - **Arch / CachyOS / Manjaro:**
   ```bash
-  sudo pacman -S rust libjpeg-turbo libraw
+  sudo pacman -S rust base-devel libjpeg-turbo libraw
   ```
 - **Fedora:**
   ```bash
-  sudo dnf install rust cargo libjpeg-turbo-devel LibRaw-devel
+  sudo dnf install rust cargo gcc libjpeg-turbo-devel LibRaw-devel
   ```
 - **Debian / Ubuntu:**
   ```bash
-  sudo apt install cargo libjpeg-turbo8-dev libraw-dev
+  sudo apt install cargo build-essential libjpeg-turbo8-dev libraw-dev
+  ```
+- **openSUSE Tumbleweed / Leap:**
+  ```bash
+  sudo zypper install rust cargo gcc libjpeg8-devel libraw-devel
   ```
 
-### 2. Build & install
+### 2. Quick install (recommended)
+
+```bash
+git clone https://github.com/AlPeFe/rafaga.git
+cd rafaga
+
+# Build & install binary, icon, and desktop entry into ~/.local
+./install.sh
+
+# Or also register rafaga as your default viewer for RAF, JPEG, PNG, and WebP:
+./install.sh --default
+```
+
+> Make sure `~/.local/bin` is in your `$PATH` (e.g., `export PATH="$HOME/.local/bin:$PATH"` in `~/.bashrc` or `~/.zshrc`). Desktop launchers use the full path automatically so double-clicking files in Dolphin / Nautilus works out of the box.
+
+### 3. Manual install
 
 ```bash
 git clone https://github.com/AlPeFe/rafaga.git
 cd rafaga
 cargo build --release
 
-mkdir -p ~/.local/bin ~/.local/share/applications ~/.local/share/icons/hicolor/256x256/apps
-ln -sf "$(pwd)/target/release/rafaga" ~/.local/bin/rafaga
-cp assets/logo.png ~/.local/share/icons/hicolor/256x256/apps/rafaga.png
-cp assets/rafaga.desktop ~/.local/share/applications/rafaga.desktop
+mkdir -p ~/.local/bin ~/.local/share/applications ~/.local/share/icons/hicolor/512x512/apps
+install -m 755 target/release/rafaga ~/.local/bin/rafaga
+install -m 644 assets/logo.png ~/.local/share/icons/hicolor/512x512/apps/rafaga.png
+sed "s|^Exec=.*|Exec=$HOME/.local/bin/rafaga %f|" assets/rafaga.desktop > ~/.local/share/applications/rafaga.desktop
 update-desktop-database ~/.local/share/applications
 ```
 
-### 3. Set as default Linux image viewer (`xdg-mime`)
+### 4. Set (or revert) default image viewer (`xdg-mime`)
+
+Associate **only Fujifilm `.RAF`** (keeping your existing viewer for other formats), or **all supported formats**:
 
 ```bash
+# Fujifilm RAF only
+xdg-mime default rafaga.desktop image/x-fuji-raf
+
+# All supported formats
 xdg-mime default rafaga.desktop image/x-fuji-raf
 xdg-mime default rafaga.desktop image/jpeg
 xdg-mime default rafaga.desktop image/png
 xdg-mime default rafaga.desktop image/webp
 ```
 
-To revert any format back to Gwenview:
+Verify active associations:
 
 ```bash
-xdg-mime default org.kde.gwenview.desktop image/jpeg
+xdg-mime query default image/x-fuji-raf
+xdg-mime query default image/jpeg
 ```
 
-### 4. CLI usage
+Revert back to Gwenview (KDE) or Loupe (GNOME) at any time:
 
 ```bash
-rafaga photo.RAF
-rafaga photo.JPG
-rafaga /path/to/folder_or_SD/
+# KDE Plasma
+xdg-mime default org.kde.gwenview.desktop image/jpeg
+xdg-mime default org.kde.gwenview.desktop image/x-fuji-raf
+
+# GNOME
+xdg-mime default org.gnome.Loupe.desktop image/jpeg
+```
+
+### 5. CLI usage
+
+```bash
+rafaga photo.RAF               # Open a Fujifilm RAF (auto-pairs with photo.JPG if present)
+rafaga photo.JPG               # Open a JPEG (auto-pairs with photo.RAF if present)
+rafaga /path/to/folder_or_SD/  # Browse an entire folder or SD card
+rafaga --help                  # Show CLI flags and shortcuts
+```
+
+### 6. Updating & uninstalling
+
+```bash
+# Update to latest master
+git pull && ./install.sh
+
+# Uninstall binary, icon, and desktop entry
+./install.sh --uninstall
 ```
