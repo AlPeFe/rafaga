@@ -921,94 +921,70 @@ impl eframe::App for RafagaApp {
                     }
                 }
 
-                // Unobtrusive compact side legend (bottom-right, above EXIF bar). Toggle with H.
+                // Ultra-compact minimalist shortcut whisper (bottom-right). Toggle with H or click.
                 if self.show_legend {
                     let mut close_legend = false;
                     Area::new(Id::new("side_legend"))
                         .order(Order::Foreground)
-                        .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-12.0, -52.0))
+                        .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-10.0, -44.0))
                         .show(ctx, |ui| {
-                            egui::Frame::NONE
-                                .fill(Color32::from_rgba_premultiplied(14, 15, 18, 175))
-                                .corner_radius(CornerRadius::same(7))
+                            let resp = egui::Frame::NONE
+                                .fill(Color32::from_rgba_premultiplied(14, 15, 18, 145))
+                                .corner_radius(CornerRadius::same(6))
                                 .stroke(Stroke::new(
                                     1.0_f32,
-                                    Color32::from_rgba_premultiplied(255, 255, 255, 16),
+                                    Color32::from_rgba_premultiplied(255, 255, 255, 14),
                                 ))
-                                .inner_margin(Margin::symmetric(9, 7))
+                                .inner_margin(Margin::symmetric(7, 5))
                                 .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            egui::RichText::new("Atajos")
-                                                .size(11.0)
-                                                .strong()
-                                                .color(Color32::from_gray(165)),
-                                        );
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                let x_btn = egui::Button::new(
-                                                    egui::RichText::new("×")
-                                                        .size(11.5)
-                                                        .color(Color32::from_gray(140)),
-                                                )
-                                                .frame(false);
-                                                if ui
-                                                    .add(x_btn)
-                                                    .on_hover_text("Ocultar leyenda (H)")
-                                                    .clicked()
-                                                {
-                                                    close_legend = true;
-                                                }
-                                            },
-                                        );
-                                    });
-                                    ui.add_space(2.0);
+                                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 1.0);
+                                    ui.spacing_mut().interact_size = Vec2::ZERO;
                                     let items = [
-                                        ("← / →", "Anterior / sig."),
-                                        ("R", "JPG ↔ RAF"),
-                                        ("D", "Modo RAW"),
-                                        ("M", "Filtro carpeta"),
-                                        ("[ / ]", "Rotar 90°"),
-                                        ("Rueda", "Zoom"),
-                                        ("0 / 1", "Ajustar / 100%"),
-                                        ("F11", "Pantalla comp."),
-                                        ("I", "Info EXIF"),
-                                        ("H", "Leyenda"),
-                                        ("Esc / Q", "Salir"),
+                                        ("←→", "Nav"),
+                                        ("R", "JPG/RAF"),
+                                        ("D", "RAW"),
+                                        ("M", "Modo"),
+                                        ("[]", "Rotar"),
+                                        ("0/1", "Zoom"),
+                                        ("I", "EXIF"),
+                                        ("H", "Ocultar"),
                                     ];
-                                    egui::Grid::new("compact_legend_grid")
-                                        .spacing([10.0, 2.0])
-                                        .show(ui, |ui| {
-                                            for (k, d) in items {
-                                                ui.label(
+                                    for (k, d) in items {
+                                        ui.horizontal(|ui| {
+                                            ui.add_sized(
+                                                [24.0, 11.5],
+                                                egui::Label::new(
                                                     egui::RichText::new(k)
-                                                        .size(11.0)
+                                                        .size(9.5)
                                                         .monospace()
-                                                        .color(ACCENT_JPG),
-                                                );
-                                                ui.label(
-                                                    egui::RichText::new(d)
-                                                        .size(11.0)
-                                                        .color(Color32::from_gray(175)),
-                                                );
-                                                ui.end_row();
-                                            }
+                                                        .color(Color32::from_rgb(130, 190, 235)),
+                                                ),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(d)
+                                                    .size(9.5)
+                                                    .color(Color32::from_gray(155)),
+                                            );
                                         });
-                                });
+                                    }
+                                })
+                                .response
+                                .interact(Sense::click());
+                            if resp.on_hover_text("Clic o H para ocultar").clicked() {
+                                close_legend = true;
+                            }
                         });
                     if close_legend {
                         self.show_legend = false;
                     }
                 } else {
-                    // Tiny discreet '?' button in bottom-right corner to re-open legend anytime.
                     let mut open_legend = false;
                     Area::new(Id::new("side_legend_reopen"))
                         .order(Order::Foreground)
-                        .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-12.0, -14.0))
+                        .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-10.0, -12.0))
                         .show(ctx, |ui| {
-                            if pill_button(ui, "?", false, Color32::from_gray(180))
-                                .on_hover_text("Mostrar atajos (H)")
+                            if pill_button(ui, "?", false, Color32::from_gray(160))
+                                .on_hover_text("Atajos (H)")
                                 .clicked()
                             {
                                 open_legend = true;
