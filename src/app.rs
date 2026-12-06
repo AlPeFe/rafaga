@@ -165,6 +165,7 @@ impl RafagaApp {
         let options = TextureOptions {
             magnification: TextureFilter::Linear,
             minification: TextureFilter::Linear,
+            mipmap_mode: Some(TextureFilter::Linear),
             ..Default::default()
         };
         let tex_name = format!("{}::{:?}", key.path.to_string_lossy(), key.variant);
