@@ -34,6 +34,26 @@ struct Toast {
     expires: Instant,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct UiVisibility {
+    hud: bool,
+    info: bool,
+    legend: bool,
+    recipe: bool,
+}
+
+impl UiVisibility {
+    fn toggle_all(&mut self) {
+        let show = !self.hud;
+        self.hud = show;
+        self.info = show;
+        self.legend = show;
+        if !show {
+            self.recipe = false;
+        }
+    }
+}
+
 pub struct RafagaApp {
     library: PhotoLibrary,
     pending_scan: Option<mpsc::Receiver<PhotoLibrary>>,
@@ -54,10 +74,8 @@ pub struct RafagaApp {
     /// Visual clockwise rotation in 90° steps (0, 1, 2, 3). Never modifies files.
     rotation_quarters: u8,
 
-    // UI toggles
-    show_info: bool,
-    show_legend: bool,
-    show_recipe: bool,
+    // UI toggles (all hidden by default; H toggles the full HUD)
+    ui_vis: UiVisibility,
     fullscreen: bool,
     toast: Option<Toast>,
     last_title: String,
@@ -114,9 +132,7 @@ impl RafagaApp {
             zoom_rel_fit: 1.0,
             pan: Vec2::ZERO,
             rotation_quarters: 0,
-            show_info: true,
-            show_legend: true,
-            show_recipe: false,
+            ui_vis: UiVisibility::default(),
             fullscreen: false,
             toast: None,
             last_title: String::new(),
@@ -244,7 +260,7 @@ impl RafagaApp {
         let mut cycle_raf_mode = false;
         let mut cycle_view_mode = false;
         let mut toggle_info = false;
-        let mut toggle_legend = false;
+        let mut toggle_hud = false;
         let mut toggle_recipe = false;
         let mut toggle_fullscreen = false;
         let mut zoom_fit = false;
@@ -291,7 +307,7 @@ impl RafagaApp {
                 toggle_recipe = true;
             }
             if i.key_pressed(Key::H) || i.key_pressed(Key::Questionmark) {
-                toggle_legend = true;
+                toggle_hud = true;
             }
             if i.key_pressed(Key::F11) {
                 toggle_fullscreen = true;
@@ -361,20 +377,20 @@ impl RafagaApp {
         }
 
         if toggle_info {
-            self.show_info = !self.show_info;
+            self.ui_vis.info = !self.ui_vis.info;
         }
         if toggle_recipe {
             let has_recipe = self
                 .current_displayed_image()
                 .is_some_and(|img| img.exif.fuji_recipe.is_some());
-            if has_recipe || self.show_recipe {
-                self.show_recipe = !self.show_recipe;
+            if has_recipe || self.ui_vis.recipe {
+                self.ui_vis.recipe = !self.ui_vis.recipe;
             } else {
                 self.show_toast("Sin receta Fujifilm en el EXIF");
             }
         }
-        if toggle_legend {
-            self.show_legend = !self.show_legend;
+        if toggle_hud {
+            self.ui_vis.toggle_all();
         }
         if rot_delta > 0 {
             self.rotate_cw();
@@ -705,7 +721,7 @@ impl eframe::App for RafagaApp {
                     painter.text(
                         rect.center(),
                         Align2::CENTER_CENTER,
-                        "rafaga — Visor rápido JPG · Fujifilm RAF (RAW real) · PNG · WebP\n\nArrastra aquí una foto o carpeta, o ábrela desde el explorador de archivos.\nPulsa H para ver los atajos.",
+                        "rafaga — Visor rápido JPG · Fujifilm RAF (RAW real) · PNG · WebP\n\nArrastra aquí una foto o carpeta, o ábrela desde el explorador de archivos.\nPulsa H para mostrar/ocultar la interfaz y atajos.",
                         FontId::proportional(16.0),
                         Color32::from_gray(170),
                     );
@@ -743,7 +759,8 @@ impl eframe::App for RafagaApp {
                     .as_ref()
                     .and_then(|(img, _)| img.exif.fuji_recipe.clone());
 
-                if let Some(entry) = self.library.current().cloned() {
+                if self.ui_vis.hud {
+                    if let Some(entry) = self.library.current().cloned() {
                     let active_fmt = entry.active_format(self.library.prefer_raf);
                     let zoom_pct = if !self.fit_to_window {
                         shown_info.as_ref().map(|(_, p)| *p)
@@ -861,7 +878,7 @@ impl eframe::App for RafagaApp {
                                             if pill_button(
                                                 ui,
                                                 &label,
-                                                self.show_recipe,
+                                                self.ui_vis.recipe,
                                                 ACCENT_FUJI,
                                             )
                                             .on_hover_text("Receta Fujifilm (P)")
@@ -881,6 +898,7 @@ impl eframe::App for RafagaApp {
                                     });
                                 });
                         });
+                    }
                 }
 
                 if click_rot_ccw {
@@ -890,16 +908,17 @@ impl eframe::App for RafagaApp {
                     self.rotate_cw();
                 }
                 if click_recipe {
-                    self.show_recipe = !self.show_recipe;
+                    self.ui_vis.recipe = !self.ui_vis.recipe;
                 }
 
                 // Sleek compact Fujifilm Recipe card (top-left below HUD bar). Toggle with P or pill click.
-                if self.show_recipe {
+                if self.ui_vis.recipe {
                     if let Some(ref rec) = current_recipe {
                         let mut close_recipe = false;
+                        let recipe_top = if self.ui_vis.hud { 50.0 } else { 14.0 };
                         Area::new(Id::new("fuji_recipe_card"))
                             .order(Order::Foreground)
-                            .fixed_pos(Pos2::new(rect.left() + 14.0, rect.top() + 50.0))
+                            .fixed_pos(Pos2::new(rect.left() + 14.0, rect.top() + recipe_top))
                             .show(ctx, |ui| {
                                 let resp = egui::Frame::NONE
                                     .fill(Color32::from_rgba_premultiplied(15, 16, 19, 205))
@@ -1003,7 +1022,7 @@ impl eframe::App for RafagaApp {
                                 }
                             });
                         if close_recipe {
-                            self.show_recipe = false;
+                            self.ui_vis.recipe = false;
                         }
                     }
                 }
@@ -1027,8 +1046,8 @@ impl eframe::App for RafagaApp {
                     self.show_toast(format!("Modo RAF: {}", self.raf_mode.label()));
                 }
 
-                // Bottom sleek EXIF & filename bar (toggle with I).
-                if self.show_info {
+                // Bottom sleek EXIF & filename bar (toggle with I or H).
+                if self.ui_vis.info {
                     if let (Some(path), Some((img, _))) = (&current_path, &shown_info) {
                         let fname = path
                             .file_name()
@@ -1075,9 +1094,9 @@ impl eframe::App for RafagaApp {
                     }
                 }
 
-                // Ultra-compact minimalist shortcut whisper (bottom-right). Toggle with H or click.
-                if self.show_legend {
-                    let mut close_legend = false;
+                // Ultra-compact minimalist shortcut whisper (bottom-right). Toggle all HUD with H or click.
+                if self.ui_vis.legend {
+                    let mut close_hud = false;
                     Area::new(Id::new("side_legend"))
                         .order(Order::Foreground)
                         .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-10.0, -44.0))
@@ -1102,7 +1121,7 @@ impl eframe::App for RafagaApp {
                                         ("[]", "Rotar"),
                                         ("0/1", "Zoom"),
                                         ("I", "EXIF"),
-                                        ("H", "Ocultar"),
+                                        ("H", "HUD"),
                                     ];
                                     for (k, d) in items {
                                         ui.horizontal(|ui| {
@@ -1125,28 +1144,12 @@ impl eframe::App for RafagaApp {
                                 })
                                 .response
                                 .interact(Sense::click());
-                            if resp.on_hover_text("Clic o H para ocultar").clicked() {
-                                close_legend = true;
+                            if resp.on_hover_text("Clic o H para ocultar todo").clicked() {
+                                close_hud = true;
                             }
                         });
-                    if close_legend {
-                        self.show_legend = false;
-                    }
-                } else {
-                    let mut open_legend = false;
-                    Area::new(Id::new("side_legend_reopen"))
-                        .order(Order::Foreground)
-                        .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-10.0, -12.0))
-                        .show(ctx, |ui| {
-                            if pill_button(ui, "?", false, Color32::from_gray(160))
-                                .on_hover_text("Atajos (H)")
-                                .clicked()
-                            {
-                                open_legend = true;
-                            }
-                        });
-                    if open_legend {
-                        self.show_legend = true;
+                    if close_hud {
+                        self.ui_vis.toggle_all();
                     }
                 }
             });
@@ -1318,5 +1321,29 @@ mod tests {
         assert_eq!(rotation_uvs(1)[1], Pos2::new(0.0, 0.0));
         assert_eq!(rotation_uvs(2)[2], Pos2::new(0.0, 0.0));
         assert_eq!(rotation_uvs(3)[3], Pos2::new(0.0, 0.0));
+    }
+
+    #[test]
+    fn ui_visibility_starts_completely_hidden_and_h_toggles_all() {
+        let mut vis = UiVisibility::default();
+        assert!(!vis.hud);
+        assert!(!vis.info);
+        assert!(!vis.legend);
+        assert!(!vis.recipe);
+
+        // First H press shows HUD, EXIF bar, and shortcut legend.
+        vis.toggle_all();
+        assert!(vis.hud);
+        assert!(vis.info);
+        assert!(vis.legend);
+        assert!(!vis.recipe);
+
+        // Opening recipe and pressing H hides everything again.
+        vis.recipe = true;
+        vis.toggle_all();
+        assert!(!vis.hud);
+        assert!(!vis.info);
+        assert!(!vis.legend);
+        assert!(!vis.recipe);
     }
 }

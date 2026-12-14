@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.3.0-161618?style=flat-square" alt="version 0.3.0" />
+  <img src="https://img.shields.io/badge/version-0.3.1-161618?style=flat-square" alt="version 0.3.1" />
   <img src="https://img.shields.io/badge/rust-edition%202024-161618?style=flat-square&logo=rust&logoColor=F4F1EA" alt="Rust" />
   <img src="https://img.shields.io/badge/linux-Wayland%20%7C%20X11-161618?style=flat-square" alt="Wayland & X11" />
   <img src="https://img.shields.io/badge/formats-RAF%20·%20JPG%20·%20PNG%20·%20WebP-D93829?style=flat-square" alt="Formats" />
@@ -60,7 +60,7 @@ Opening folders from modern Fujifilm cameras (such as **X100VI / X-T5 / X-H2**, 
 - **Native PNG & WebP support** with a subtle dark checkerboard backdrop for transparent images.
 - **Async directory scanning & lean cache:** displays the target file immediately even on SD cards with thousands of files, capped at **220 MiB RAM** and **4 GPU textures**.
 - **Native Fujifilm Film Simulation Recipe inspector (`P`):** reads the `FUJIFILM` EXIF `MakerNote` (0 ms overhead) on both `.JPG` and `.RAF` files to display Film Simulation (Classic Negative, Reala Ace, Nostalgic Neg, Acros, Classic Chrome, etc.), Dynamic Range, White Balance + R/B shift, Highlight/Shadow tone, Color, Sharpness, High ISO NR, Clarity, Grain, and Color Chrome effects.
-- **Distraction-free UI:** clean bottom EXIF bar (`I`), quick GPU rotate buttons (`↺` / `↻`), clickable Fuji recipe pill (`P`), and an ultra-compact semi-transparent side shortcut legend (`H`).
+- **Distraction-free UI (clean canvas by default):** all overlays (counter, rotate buttons, EXIF bar, and shortcut legend) start hidden — press **`H`** to toggle the entire HUD on or off, **`I`** for the bottom EXIF bar, and **`P`** for the Fujifilm recipe card.
 
 ---
 
@@ -148,7 +148,7 @@ flowchart LR
 
 ## Controls & Shortcuts
 
-A **compact, semi-transparent shortcut legend** sits unobtrusively in the bottom-right corner (toggle with `H` or `×`).
+All UI overlays start **hidden by default** for a completely distraction-free view — press **`H`** (or `?`) to show or hide the entire HUD (top bar, EXIF bar, and compact shortcut legend).
 
 | Input | Action |
 | --- | --- |
@@ -165,7 +165,7 @@ A **compact, semi-transparent shortcut legend** sits unobtrusively in the bottom
 | `1` | 100% zoom (1:1 actual pixels) |
 | `F11` or double-click | Toggle fullscreen |
 | `I` | Toggle bottom EXIF bar |
-| `H` or `?` | Toggle compact side legend |
+| `H` or `?` | Toggle all UI overlays (hidden by default) |
 | `Esc` or `Q` | Quit |
 
 ---

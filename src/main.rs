@@ -30,7 +30,7 @@ fn main() -> eframe::Result<()> {
                 println!("  1                  Zoom 100%");
                 println!("  F11 / Doble clic   Pantalla completa");
                 println!("  I                  Mostrar/ocultar barra EXIF");
-                println!("  H / ?              Mostrar/ocultar leyenda lateral");
+                println!("  H / ?              Mostrar/ocultar toda la interfaz (oculta por defecto)");
                 println!("  Esc / Q            Salir");
                 return Ok(());
             }
